@@ -13,10 +13,10 @@ require (
 	github.com/go-logr/zapr v1.3.0
 	github.com/go-logr/zerologr v1.2.3
 	github.com/miekg/dns v1.1.72
-	github.com/rs/zerolog v1.35.1
-	github.com/sirupsen/logrus v1.10.2
 	github.com/pritunl/mongo-go-driver/ext/awsauth v0.0.0
 	github.com/pritunl/mongo-go-driver/v2 v2.0.0-alpha2
+	github.com/rs/zerolog v1.35.1
+	github.com/sirupsen/logrus v1.10.2
 	go.uber.org/zap v1.28.0
 )
 
@@ -35,7 +35,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/sts v1.44.1 // indirect
 	github.com/aws/smithy-go v1.27.3 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
-	github.com/klauspost/compress v1.20.3 // indirect
+	github.com/klauspost/compress v1.21.0 // indirect
 	github.com/mattn/go-colorable v0.1.14 // indirect
 	github.com/mattn/go-isatty v0.0.20 // indirect
 	github.com/xdg-go/scram v1.4.0 // indirect
