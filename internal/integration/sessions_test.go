@@ -13,14 +13,17 @@ import (
 	"fmt"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pritunl/mongo-go-driver/v2/bson"
+	"github.com/pritunl/mongo-go-driver/v2/event"
 	"github.com/pritunl/mongo-go-driver/v2/internal/assert"
 	"github.com/pritunl/mongo-go-driver/v2/internal/integration/mtest"
 	"github.com/pritunl/mongo-go-driver/v2/internal/mongoutil"
 	"github.com/pritunl/mongo-go-driver/v2/internal/require"
+	"github.com/pritunl/mongo-go-driver/v2/internal/testutil"
 	"github.com/pritunl/mongo-go-driver/v2/mongo"
 	"github.com/pritunl/mongo-go-driver/v2/mongo/options"
 	"github.com/pritunl/mongo-go-driver/v2/mongo/readpref"
@@ -36,14 +39,14 @@ func TestSessionPool(t *testing.T) {
 		sess, err := mt.Client.StartSession()
 		assert.Nil(mt, err, "StartSession error: %v", err)
 		defer sess.EndSession(context.Background())
-		initialLastUsedTime := sess.ClientSession().LastUsed
+		initialLastUsedTime := testutil.GetUnexportedFieldAs[*session.Client](sess, "clientSession").LastUsed
 
 		err = mongo.WithSession(context.Background(), sess, func(sc context.Context) error {
 			return mt.Client.Ping(sc, readpref.Primary())
 		})
 		assert.Nil(mt, err, "WithSession error: %v", err)
 
-		newLastUsedTime := sess.ClientSession().LastUsed
+		newLastUsedTime := testutil.GetUnexportedFieldAs[*session.Client](sess, "clientSession").LastUsed
 		assert.True(mt, newLastUsedTime.After(initialLastUsedTime),
 			"last used time %s is not after the initial last used time %s", newLastUsedTime, initialLastUsedTime)
 	})
@@ -506,7 +509,183 @@ func TestSessionsProse(t *testing.T) {
 
 		limitedSessMsg := "expected session count to be less than the number of operations: %v"
 		assert.True(mt, limitedSessionUse, limitedSessMsg, len(ops))
+	})
 
+	mt.ResetClient(options.Client())
+	client := mt.Client
+	heartbeatStarted := make(chan struct{}, 1)
+	heartbeatSucceeded := make(chan struct{}, 1)
+	var clusterTimeAdvanced uint32
+	serverMonitor := &event.ServerMonitor{
+		ServerHeartbeatStarted: func(*event.ServerHeartbeatStartedEvent) {
+			if atomic.LoadUint32(&clusterTimeAdvanced) == 1 {
+				select {
+				case heartbeatStarted <- struct{}{}:
+					// NOOP
+				default:
+					// NOOP
+				}
+			}
+		},
+		ServerHeartbeatSucceeded: func(*event.ServerHeartbeatSucceededEvent) {
+			if atomic.LoadUint32(&clusterTimeAdvanced) == 1 {
+				select {
+				case heartbeatSucceeded <- struct{}{}:
+					// NOOP
+				default:
+					// NOOP
+				}
+			}
+		},
+	}
+	pingOpts := mtest.NewOptions().
+		CreateCollection(false).
+		ClientOptions(options.Client().
+			SetServerMonitor(serverMonitor).
+			SetHeartbeatInterval(500 * time.Millisecond). // Minimum interval
+			SetDirect(true)).
+		ClientType(mtest.Pinned)
+	mt.RunOpts("20 Drivers do not gossip $clusterTime on SDAM commands", pingOpts, func(mt *mtest.T) {
+		wait := func(mt *mtest.T, ch <-chan struct{}, label string) {
+			mt.Helper()
+
+			select {
+			case <-ch:
+			case <-time.After(5 * time.Second):
+				mt.Fatalf("timed out waiting for %s", label)
+			}
+		}
+
+		err := mt.Client.Ping(context.Background(), readpref.Primary())
+		assert.NoError(mt, err, "expected no error, got: %v", err)
+
+		_, err = client.Database("test").Collection("test").InsertOne(context.Background(), bson.D{{"advance", "$clusterTime"}})
+		require.NoError(mt, err, "expected no error inserting document, got: %v", err)
+
+		atomic.StoreUint32(&clusterTimeAdvanced, 1)
+		wait(mt, heartbeatStarted, "ServerHeartbeatStartedEvent")
+		wait(mt, heartbeatSucceeded, "ServerHeartbeatSucceededEvent")
+
+		err = mt.Client.Ping(context.Background(), readpref.Primary())
+		require.NoError(mt, err, "expected no error, got: %v", err)
+
+		succeededEvents := mt.GetAllSucceededEvents()
+		require.Len(mt, succeededEvents, 2, "expected 2 succeeded events, got: %v", len(succeededEvents))
+		require.Equal(mt, "ping", succeededEvents[0].CommandName, "expected first command to be ping, got: %v", succeededEvents[0].CommandName)
+		initialClusterTime, err := succeededEvents[0].Reply.LookupErr("$clusterTime")
+		require.NoError(mt, err, "$clusterTime not found in response")
+
+		startedEvents := mt.GetAllStartedEvents()
+		require.Len(mt, startedEvents, 2, "expected 2 started events, got: %v", len(startedEvents))
+		require.Equal(mt, "ping", startedEvents[1].CommandName, "expected second command to be ping, got: %v", startedEvents[1].CommandName)
+		currentClusterTime, err := startedEvents[1].Command.LookupErr("$clusterTime")
+		require.NoError(mt, err, "$clusterTime not found in command")
+		assert.Equal(mt, initialClusterTime, currentClusterTime, "expected same cluster time, got %v and %v", initialClusterTime, currentClusterTime)
+	})
+}
+
+func TestSessionsProse_21_SettingSnapshotTimeWithoutSnapshot(t *testing.T) {
+	// 21. Having snapshotTime set and snapshot set to false is not allowed.
+	mtOpts := mtest.
+		NewOptions().
+		MinServerVersion("5.0").
+		Topologies(mtest.ReplicaSet, mtest.Sharded)
+
+	mt := mtest.New(t, mtOpts)
+
+	mt.Setup()
+
+	// Start a session by calling startSession with snapshot = false and
+	// snapshotTime = new Timestamp(1).
+	sessOpts := options.Session().SetSnapshot(false).SetSnapshotTime(bson.Timestamp{T: 1})
+
+	_, err := mt.Client.StartSession(sessOpts)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "snapshotTime cannot be set when snapshot is false")
+}
+
+func TestSessionsProse_22_SnapshotTimeGetterReturnsErrorForNonSnapshotSessions(t *testing.T) {
+	// 22. Retrieving `snapshotTime` on a non-snapshot session raises an error
+	t.Skip("Skipping test for prose 22; Go driver does not have a getter that raises an error.")
+}
+
+func TestSessionsProse_23_EnsureSnapshotTimeIsImmutable(t *testing.T) {
+	// 23. Ensure `snapshotTime` is Read-Only
+
+	mtOpts := mtest.
+		NewOptions().
+		MinServerVersion("5.0").
+		Topologies(mtest.ReplicaSet, mtest.Sharded)
+
+	mt := mtest.New(t, mtOpts)
+
+	mt.Setup()
+
+	sess, err := mt.Client.StartSession(options.Session().SetSnapshot(false))
+	require.NoError(mt, err)
+	defer sess.EndSession(context.Background())
+
+	// Verify initial state
+	require.Empty(mt, sess.SnapshotTime())
+
+	// Attempt mutation through one GetClientSessionFromSession call
+	snapshotTime := sess.SnapshotTime()
+	snapshotTime.I = 1
+
+	// Second GetClientSessionFromSession call should return independent copy
+	require.Empty(mt, sess.SnapshotTime())
+}
+
+func TestSession_TransactionRunning(t *testing.T) {
+	mtOpts := mtest.
+		NewOptions().
+		Topologies(mtest.ReplicaSet, mtest.Sharded)
+
+	mt := mtest.New(t, mtOpts)
+
+	mt.Run("empty session returns false", func(mt *mtest.T) {
+		require.False(mt, (&mongo.Session{}).TransactionRunning())
+	})
+
+	mt.Run("no transaction returns false", func(mt *mtest.T) {
+		sess, err := mt.Client.StartSession()
+		require.NoError(mt, err)
+
+		defer sess.EndSession(context.Background())
+
+		require.False(mt, sess.TransactionRunning())
+	})
+
+	mt.Run("transaction returns true", func(mt *mtest.T) {
+		sess, err := mt.Client.StartSession()
+		require.NoError(mt, err)
+
+		defer sess.EndSession(context.Background())
+
+		require.NoError(mt, sess.StartTransaction())
+		require.True(mt, sess.TransactionRunning())
+	})
+
+	mt.Run("after commit returns false", func(mt *mtest.T) {
+		sess, err := mt.Client.StartSession()
+		require.NoError(mt, err)
+
+		defer sess.EndSession(context.Background())
+
+		require.NoError(mt, sess.StartTransaction())
+		require.NoError(mt, sess.CommitTransaction(context.Background()))
+		require.False(mt, sess.TransactionRunning())
+	})
+
+	mt.Run("after abort returns false", func(mt *mtest.T) {
+		sess, err := mt.Client.StartSession()
+		require.NoError(mt, err)
+
+		defer sess.EndSession(context.Background())
+
+		require.NoError(mt, sess.StartTransaction())
+		require.NoError(mt, sess.AbortTransaction(context.Background()))
+		require.False(mt, sess.TransactionRunning())
 	})
 }
 

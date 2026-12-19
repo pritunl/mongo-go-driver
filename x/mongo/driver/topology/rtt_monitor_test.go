@@ -18,13 +18,13 @@ import (
 	"time"
 
 	"github.com/pritunl/mongo-go-driver/v2/internal/assert"
+	"github.com/pritunl/mongo-go-driver/v2/internal/handshake/operation"
 	"github.com/pritunl/mongo-go-driver/v2/internal/require"
 	"github.com/pritunl/mongo-go-driver/v2/mongo/address"
 	"github.com/pritunl/mongo-go-driver/v2/x/bsonx/bsoncore"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/drivertest"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/mnet"
-	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/operation"
 )
 
 func makeHelloReply() []byte {
@@ -385,7 +385,8 @@ func TestRTTMonitor_min(t *testing.T) {
 			samples: []time.Duration{
 				-1 * time.Millisecond,
 				1 * time.Millisecond,
-				2 * time.Millisecond},
+				2 * time.Millisecond,
+			},
 			want: 1 * time.Millisecond,
 		},
 		{

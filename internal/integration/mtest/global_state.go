@@ -9,10 +9,13 @@ package mtest
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/pritunl/mongo-go-driver/v2/bson"
 	"github.com/pritunl/mongo-go-driver/v2/internal/failpoint"
+	"github.com/pritunl/mongo-go-driver/v2/internal/integtest"
 	"github.com/pritunl/mongo-go-driver/v2/mongo"
+	"github.com/pritunl/mongo-go-driver/v2/mongo/options"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/connstring"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/topology"
 )
@@ -93,4 +96,130 @@ func SetRawFailPoint(fp bson.Raw, client *mongo.Client) error {
 		return fmt.Errorf("error creating fail point: %w", err)
 	}
 	return nil
+}
+
+// AdvanceConfigClusterTime advances the config server's cluster time to the
+// mongos cluster time so a change stream open doesn't block waiting for it.
+//
+// This is only needed on 9.0+ sharded clusters (see DRIVERS-3556 /
+// SERVER-129623), so it is a no-op for any other topology or server version.
+func AdvanceConfigClusterTime(ctx context.Context) error {
+	if ClusterTopologyKind() != Sharded || CompareServerVersions(ServerVersion(), "9.0") < 0 {
+		return nil
+	}
+
+	admin := GlobalClient().Database("admin")
+
+	pingRes, err := admin.RunCommand(ctx, bson.D{{Key: "ping", Value: 1}}).Raw()
+	if err != nil {
+		return fmt.Errorf("error running ping command: %w", err)
+	}
+
+	targetClusterTimeVal, err := pingRes.LookupErr("$clusterTime", "clusterTime")
+	if err != nil {
+		return fmt.Errorf("error looking up $clusterTime in ping response: %w", err)
+	}
+
+	targetT, targetI := targetClusterTimeVal.Timestamp()
+
+	var shardMap struct {
+		Map struct {
+			Config string `bson:"config"`
+		} `bson:"map"`
+	}
+	if err := admin.RunCommand(ctx, bson.D{{Key: "getShardMap", Value: 1}}).Decode(&shardMap); err != nil {
+		return fmt.Errorf("error running getShardMap command: %w", err)
+	}
+	_, hosts, ok := strings.Cut(shardMap.Map.Config, "/")
+	if !ok {
+		return fmt.Errorf("error parsing config shard map: %v", shardMap)
+	}
+	configHost, _, _ := strings.Cut(hosts, ",")
+
+	clientOpts := options.Client().
+		ApplyURI(ClusterURI()).
+		SetHosts([]string{configHost}).
+		SetDirect(true)
+	integtest.AddTestServerAPIVersion(clientOpts)
+
+	cfgClient, err := mongo.Connect(clientOpts)
+	if err != nil {
+		return fmt.Errorf("error connecting to config server: %w", err)
+	}
+	defer func() { _ = cfgClient.Disconnect(ctx) }()
+
+	// Gossip the mongos cluster time to the config server so its clock jumps
+	// straight to the target. Appending oplog notes alone only advances it one
+	// increment per note, which can't catch up after a burst of shard writes.
+	// The server requires the signature mongos sent, so forward the whole
+	// $clusterTime document rather than just the timestamp.
+	clusterTimeVal, err := pingRes.LookupErr("$clusterTime")
+	if err != nil {
+		return fmt.Errorf("error looking up $clusterTime in ping response: %w", err)
+	}
+
+	clusterTime, err := bson.Marshal(bson.D{{Key: "$clusterTime", Value: clusterTimeVal}})
+	if err != nil {
+		return fmt.Errorf("error marshaling $clusterTime: %w", err)
+	}
+
+	sess, err := cfgClient.StartSession()
+	if err != nil {
+		return fmt.Errorf("error starting config server session: %w", err)
+	}
+	defer sess.EndSession(ctx)
+
+	if err := sess.AdvanceClusterTime(clusterTime); err != nil {
+		return fmt.Errorf("error advancing session cluster time: %w", err)
+	}
+
+	sessCtx := mongo.NewSessionContext(ctx, sess)
+
+	t, i, err := appendNote(sessCtx, cfgClient)
+	if err != nil {
+		return fmt.Errorf("error appending oplog note: %w", err)
+	}
+
+	if clusterTimeBehind(t, i, targetT, targetI) {
+		return fmt.Errorf("config server cluster time is still behind mongos cluster time after gossiping it")
+	}
+
+	// Fire a few more appendOplogNote calls after config has caught up, pushing
+	// the clock past the  mongos time rather than just level with it.
+	const marginNotes = 5
+	for range marginNotes {
+		if _, _, err = appendNote(sessCtx, cfgClient); err != nil {
+			return fmt.Errorf("error appending oplog note: %w", err)
+		}
+	}
+
+	return nil
+}
+
+// appendNote appends an oplog note to the cluster and returns the cluster time
+// of the note.
+func appendNote(ctx context.Context, client *mongo.Client) (uint32, uint32, error) {
+	note := bson.D{{Key: "cursor-test", Value: "advance config server cluster time"}}
+
+	res, err := client.Database("admin").RunCommand(ctx,
+		bson.D{{Key: "appendOplogNote", Value: 1}, {Key: "data", Value: note}}).Raw()
+	if err != nil {
+		return 0, 0, err
+	}
+
+	clusterTimeVal, err := res.LookupErr("$clusterTime", "clusterTime")
+	if err != nil {
+		return 0, 0, fmt.Errorf("error looking up $clusterTime in appendOplogNote response: %w", err)
+	}
+
+	t, i := clusterTimeVal.Timestamp()
+	return t, i, nil
+}
+
+func clusterTimeBehind(curT, curI, targetT, targetI uint32) bool {
+	if curT != targetT {
+		return curT < targetT
+	}
+
+	return curI < targetI
 }

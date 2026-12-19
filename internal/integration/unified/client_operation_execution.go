@@ -168,6 +168,36 @@ func executeListDatabases(ctx context.Context, operation *operation, nameOnly bo
 	return newDocumentResult(raw, nil), nil
 }
 
+func executeDropDatabase(ctx context.Context, operation *operation) (*operationResult, error) {
+	client, err := entities(ctx).client(operation.Object)
+	if err != nil {
+		return nil, err
+	}
+
+	var dbName string
+	elems, err := operation.Arguments.Elements()
+	if err != nil {
+		return nil, err
+	}
+	for _, elem := range elems {
+		key := elem.Key()
+		val := elem.Value()
+
+		switch key {
+		case "database":
+			dbName = val.StringValue()
+		default:
+			return nil, fmt.Errorf("unrecognized dropDatabase option %q", key)
+		}
+	}
+	if dbName == "" {
+		return nil, newMissingArgumentError("database")
+	}
+
+	err = client.Database(dbName).Drop(ctx)
+	return newErrorResult(err), nil
+}
+
 func executeClientBulkWrite(ctx context.Context, operation *operation) (*operationResult, error) {
 	client, err := entities(ctx).client(operation.Object)
 	if err != nil {
@@ -305,6 +335,36 @@ func executeClientBulkWrite(ctx context.Context, operation *operation) (*operati
 	rawBuilder.AppendDocument("updateResults", resBuilder.Build())
 
 	return newDocumentResult(rawBuilder.Build(), err), nil
+}
+
+func executeAppendMetadata(ctx context.Context, op *operation) (*operationResult, error) {
+	client, err := entities(ctx).client(op.Object)
+	if err != nil {
+		return nil, fmt.Errorf("error getting client entity: %w", err)
+	}
+
+	elems, err := op.Arguments.Elements()
+	if err != nil {
+		return nil, fmt.Errorf("error getting appendMetadata arguments: %w", err)
+	}
+
+	driverInfo := options.DriverInfo{}
+	for _, elem := range elems {
+		key := elem.Key()
+		val := elem.Value()
+
+		if key == "driverInfoOptions" {
+			if err = bson.Unmarshal(val.Value, &driverInfo); err != nil {
+				return nil, fmt.Errorf("error unmarshaling driverInfoOptions: %w", err)
+			}
+		}
+	}
+
+	if err := client.AppendDriverInfoErr(driverInfo); err != nil {
+		return newErrorResult(err), nil
+	}
+
+	return newEmptyResult(), nil
 }
 
 func createClientInsertOneModel(value bson.Raw) (*mongo.ClientBulkWrite, error) {

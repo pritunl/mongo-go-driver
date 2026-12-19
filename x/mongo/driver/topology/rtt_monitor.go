@@ -13,9 +13,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pritunl/mongo-go-driver/v2/internal/handshake/operation"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/mnet"
-	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/operation"
 )
 
 const (
@@ -114,12 +114,12 @@ func (r *rttMonitor) start() {
 	defer ticker.Stop()
 
 	for {
-		conn := r.cfg.createConnectionFn()
+		conn = r.cfg.createConnectionFn()
 
 		ctx, cancel := context.WithTimeout(r.ctx, r.cfg.connectTimeout)
-		defer cancel()
 
 		err := conn.connect(ctx)
+		cancel()
 
 		// Add an RTT sample from the new connection handshake and start a runHellos() loop if we
 		// successfully established the new connection. Otherwise, close the connection and try to
@@ -223,16 +223,16 @@ func (r *rttMonitor) min() time.Duration {
 		return 0
 	}
 
-	var min time.Duration
+	var minRTT time.Duration
 	for e := r.movingMin.Front(); e != nil; e = e.Next() {
 		val := e.Value.(time.Duration)
 
-		if min == 0 || val < min {
-			min = val
+		if minRTT == 0 || val < minRTT {
+			minRTT = val
 		}
 	}
 
-	return min
+	return minRTT
 }
 
 // stddev will return the current moving stddev.
@@ -294,5 +294,6 @@ func (r *rttMonitor) Stats() string {
 		"network round-trip time stats: moving avg: %v, min: %v, moving stddev: %v",
 		r.averageRTT,
 		r.minRTT,
-		r.stddevRTT)
+		r.stddevRTT,
+	)
 }

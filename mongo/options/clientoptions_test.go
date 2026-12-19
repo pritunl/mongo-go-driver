@@ -14,10 +14,14 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,23 +33,38 @@ import (
 	"github.com/pritunl/mongo-go-driver/v2/internal/httputil"
 	"github.com/pritunl/mongo-go-driver/v2/internal/optionsutil"
 	"github.com/pritunl/mongo-go-driver/v2/internal/ptrutil"
+	"github.com/pritunl/mongo-go-driver/v2/internal/require"
 	"github.com/pritunl/mongo-go-driver/v2/mongo/readconcern"
 	"github.com/pritunl/mongo-go-driver/v2/mongo/readpref"
 	"github.com/pritunl/mongo-go-driver/v2/mongo/writeconcern"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/connstring"
+	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/dns"
 )
 
 var tClientOptions = reflect.TypeOf(&ClientOptions{})
 
+// useSRVResolver makes ApplyURI resolve every SRV URI to the single SRV target,
+// instead of using DNS.
+func useSRVResolver(t *testing.T, target string) {
+	t.Helper()
+
+	original := dns.DefaultResolver
+	dns.DefaultResolver = &dns.Resolver{
+		LookupSRV: func(_, _, _ string) (string, []*net.SRV, error) {
+			return "", []*net.SRV{{Target: target, Port: 27017}}, nil
+		},
+		LookupTXT: func(string) ([]string, error) { return nil, nil },
+	}
+	t.Cleanup(func() { dns.DefaultResolver = original })
+}
+
 func TestClientOptions(t *testing.T) {
 	t.Run("ApplyURI/doesn't overwrite previous errors", func(t *testing.T) {
 		uri := "not-mongo-db-uri://"
-		want := fmt.Errorf(
-			"error parsing uri: %w",
-			errors.New(`scheme must be "mongodb" or "mongodb+srv"`))
+		want := errors.New(`error parsing uri: invalid connection string: scheme must be "mongodb" or "mongodb+srv"`)
 		co := Client().ApplyURI(uri).ApplyURI("mongodb://localhost/")
 		got := co.Validate()
-		if !cmp.Equal(got, want, cmp.Comparer(compareErrors)) {
+		if !compareErrors(got, want) {
 			t.Errorf("Did not received expected error. got %v; want %v", got, want)
 		}
 	})
@@ -81,6 +100,7 @@ func TestClientOptions(t *testing.T) {
 			{"TLSConfig", (*ClientOptions).SetTLSConfig, &tls.Config{}, "TLSConfig", false},
 			{"WriteConcern", (*ClientOptions).SetWriteConcern, writeconcern.Majority(), "WriteConcern", false},
 			{"ZlibLevel", (*ClientOptions).SetZlibLevel, 6, "ZlibLevel", true},
+			{"DisableCertificateRevocationCheck", (*ClientOptions).SetDisableCertificateRevocationCheck, true, "DisableCertificateRevocationCheck", true},
 			{"DisableOCSPEndpointCheck", (*ClientOptions).SetDisableOCSPEndpointCheck, true, "DisableOCSPEndpointCheck", true},
 			{"LoadBalanced", (*ClientOptions).SetLoadBalanced, true, "LoadBalanced", true},
 		}
@@ -359,6 +379,165 @@ func TestClientOptions(t *testing.T) {
 			})
 		}
 	})
+	t.Run("srvAllowedHostsSuffix validation", func(t *testing.T) {
+		srvURI := &connstring.ConnString{
+			Scheme:                connstring.SchemeMongoDBSRV,
+			SRVAllowedHostsSuffix: "mongodb.com",
+		}
+
+		t.Run("is accepted with an SRV URI and is not modified by Validate", func(t *testing.T) {
+			opts := Client().SetSRVAllowedHostsSuffix(".MongoDB.com.")
+			opts.connString = srvURI
+
+			require.NoError(t, opts.Validate())
+			require.Equal(t, ".MongoDB.com.", *opts.SRVAllowedHostsSuffix,
+				"expected Validate to leave the user-supplied value unchanged")
+		})
+		t.Run("is rejected when it differs from the suffix the SRV records were resolved with", func(t *testing.T) {
+			opts := Client().SetSRVAllowedHostsSuffix(".example.com")
+			opts.connString = srvURI
+
+			err := opts.Validate()
+			require.Equal(t, connstring.ErrSRVAllowedHostsSuffixAfterApplyURI, err,
+				"expected %v, got %v", connstring.ErrSRVAllowedHostsSuffixAfterApplyURI, err)
+		})
+		t.Run("is applied only if it is set before ApplyURI", func(t *testing.T) {
+			useSRVResolver(t, "cluster.mongodb.com")
+			const uri = "mongodb+srv://blogs.mongodb.com"
+
+			before := Client().SetSRVAllowedHostsSuffix(".mongodb.com").ApplyURI(uri)
+			require.NoError(t, before.Validate(), "suffix set before ApplyURI")
+
+			after := Client().ApplyURI(uri).SetSRVAllowedHostsSuffix(".mongodb.com")
+			err := after.Validate()
+			require.Equal(t, connstring.ErrSRVAllowedHostsSuffixAfterApplyURI, err,
+				"expected %v, got %v", connstring.ErrSRVAllowedHostsSuffixAfterApplyURI, err)
+		})
+		t.Run("set after a failed ApplyURI reports that it must be set before", func(t *testing.T) {
+			useSRVResolver(t, "cluster.example.com")
+			const uri = "mongodb+srv://blogs.mongodb.com"
+
+			err := Client().ApplyURI(uri).SetSRVAllowedHostsSuffix(".example.com").Validate()
+			require.ErrorContains(t, err, "error parsing uri")
+			require.ErrorIs(t, err, connstring.ErrSRVAllowedHostsSuffixAfterApplyURI)
+			require.ErrorIs(t, err, dns.ErrSRVDomainMismatch)
+		})
+		t.Run("is rejected with a non-SRV URI", func(t *testing.T) {
+			testCases := []struct {
+				name string
+				opts *ClientOptions
+			}{
+				{
+					"suffix set after the URI",
+					Client().ApplyURI("mongodb://localhost:27017").SetSRVAllowedHostsSuffix(".mongodb.com"),
+				},
+				{
+					"suffix set before the URI",
+					Client().SetSRVAllowedHostsSuffix(".mongodb.com").ApplyURI("mongodb://localhost:27017"),
+				},
+			}
+			for _, tc := range testCases {
+				t.Run(tc.name, func(t *testing.T) {
+					err := tc.opts.Validate()
+					require.Equal(t, connstring.ErrSRVAllowedHostsSuffixWithNonSRVURI, err,
+						"expected %v, got %v", connstring.ErrSRVAllowedHostsSuffixWithNonSRVURI, err)
+				})
+			}
+		})
+	})
+	t.Run("srvHostValidator validation", func(t *testing.T) {
+		validator := func(string) (bool, error) { return true, nil }
+
+		t.Run("9. Throw when both srvAllowedHostsSuffix and srvHostValidator are configured (Validate)", func(t *testing.T) {
+			opts := Client().
+				SetSRVAllowedHostsSuffix(".mongodb.com").
+				SetSRVHostValidator(validator)
+
+			err := opts.Validate()
+			require.Equal(t, connstring.ErrSRVAllowedHostsSuffixWithHostValidator, err,
+				"expected %v, got %v", connstring.ErrSRVAllowedHostsSuffixWithHostValidator, err)
+		})
+		t.Run("13. Throw when srvHostValidator is used with a non-SRV URI (Validate)", func(t *testing.T) {
+			opts := Client().
+				ApplyURI("mongodb://localhost:27017").
+				SetSRVHostValidator(validator)
+
+			err := opts.Validate()
+			require.Equal(t, connstring.ErrSRVHostValidatorWithNonSRVURI, err,
+				"expected %v, got %v", connstring.ErrSRVHostValidatorWithNonSRVURI, err)
+		})
+		t.Run("is applied only if it is set before ApplyURI", func(t *testing.T) {
+			useSRVResolver(t, "cluster.mongodb.com")
+			const uri = "mongodb+srv://blogs.mongodb.com"
+
+			before := Client().SetSRVHostValidator(validator).ApplyURI(uri)
+			require.NoError(t, before.Validate(), "validator set before ApplyURI")
+
+			after := Client().ApplyURI(uri).SetSRVHostValidator(validator)
+			err := after.Validate()
+			require.Equal(t, connstring.ErrSRVHostValidatorAfterApplyURI, err,
+				"expected %v, got %v", connstring.ErrSRVHostValidatorAfterApplyURI, err)
+
+			require.NoError(t, MergeClientOptions(before, Client().SetAppName("a")).Validate(), "merged options")
+		})
+		t.Run("set after a failed ApplyURI reports that it must be set before", func(t *testing.T) {
+			useSRVResolver(t, "cluster.example.com")
+			const uri = "mongodb+srv://blogs.mongodb.com"
+
+			err := Client().ApplyURI(uri).SetSRVHostValidator(validator).Validate()
+			require.ErrorContains(t, err, "error parsing uri")
+			require.ErrorIs(t, err, connstring.ErrSRVHostValidatorAfterApplyURI)
+			require.ErrorIs(t, err, dns.ErrSRVDomainMismatch)
+
+			err = MergeClientOptions(Client().ApplyURI(uri), Client().SetSRVHostValidator(validator)).Validate()
+			require.ErrorIs(t, err, connstring.ErrSRVHostValidatorAfterApplyURI)
+		})
+		t.Run("merged options take the SRV state of the last ApplyURI", func(t *testing.T) {
+			useSRVResolver(t, "cluster.mongodb.com")
+			const uri = "mongodb+srv://blogs.mongodb.com"
+
+			first := Client().SetSRVHostValidator(validator).ApplyURI(uri)
+			second := Client().ApplyURI(uri)
+
+			require.NoError(t, MergeClientOptions(second, first).Validate(), "first applied last")
+			err := MergeClientOptions(first, second).Validate()
+			require.ErrorIs(t, err, connstring.ErrSRVHostValidatorAfterApplyURI)
+		})
+		t.Run("a failure that the validator caused has no hint", func(t *testing.T) {
+			useSRVResolver(t, "cluster.mongodb.com")
+
+			err := Client().
+				SetSRVHostValidator(func(string) (bool, error) { return false, nil }).
+				ApplyURI("mongodb+srv://blogs.mongodb.com").
+				Validate()
+			require.ErrorContains(t, err, "error parsing uri")
+			require.NotContains(t, err.Error(), "must be set before ApplyURI")
+		})
+		t.Run("a failure unrelated to the options has no hint", func(t *testing.T) {
+			err := Client().ApplyURI("mongodb+srv://blogs.mongodb.com:27017").Validate()
+			require.ErrorContains(t, err, "error parsing uri")
+			require.NotContains(t, err.Error(), "must be set before ApplyURI")
+		})
+		t.Run("srvHostValidator is reported before the URI is parsed", func(t *testing.T) {
+			opts := Client().
+				SetSRVHostValidator(validator).
+				ApplyURI("mongodb://localhost:27017")
+
+			err := opts.Validate()
+			require.Equal(t, connstring.ErrSRVHostValidatorWithNonSRVURI, err,
+				"expected %v, got %v", connstring.ErrSRVHostValidatorWithNonSRVURI, err)
+		})
+		t.Run("srvAllowedHostsSuffix with srvHostValidator is reported before the URI is parsed", func(t *testing.T) {
+			opts := Client().
+				SetSRVAllowedHostsSuffix(".mongodb.com").
+				SetSRVHostValidator(validator).
+				ApplyURI("mongodb+srv://blogs.mongodb.com")
+
+			err := opts.Validate()
+			require.Equal(t, connstring.ErrSRVAllowedHostsSuffixWithHostValidator, err,
+				"expected %v, got %v", connstring.ErrSRVAllowedHostsSuffixWithHostValidator, err)
+		})
+	})
 	t.Run("srvMaxHosts validation", func(t *testing.T) {
 		t.Parallel()
 
@@ -459,13 +638,16 @@ func TestClientOptions(t *testing.T) {
 			},
 			{
 				name: "cannot set both OIDCMachineCallback and OIDCHumanCallback simultaneously",
-				opts: Client().SetAuth(Credential{AuthMechanism: "MONGODB-OIDC",
-					OIDCMachineCallback: emptyCb, OIDCHumanCallback: emptyCb}),
+				opts: Client().SetAuth(Credential{
+					AuthMechanism:       "MONGODB-OIDC",
+					OIDCMachineCallback: emptyCb, OIDCHumanCallback: emptyCb,
+				}),
 				err: fmt.Errorf("cannot set both OIDCMachineCallback and OIDCHumanCallback, only one may be specified"),
 			},
 			{
 				name: "cannot set ALLOWED_HOSTS without OIDCHumanCallback",
-				opts: Client().SetAuth(Credential{AuthMechanism: "MONGODB-OIDC",
+				opts: Client().SetAuth(Credential{
+					AuthMechanism:           "MONGODB-OIDC",
 					OIDCMachineCallback:     emptyCb,
 					AuthMechanismProperties: map[string]string{"ALLOWED_HOSTS": "www.example.com"},
 				}),
@@ -525,6 +707,62 @@ func TestClientOptions(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestValidate_PLAINAuth(t *testing.T) {
+	testCases := []struct {
+		name    string
+		opts    *ClientOptions
+		wantErr string // Empty means no error is expected.
+	}{
+		{
+			name:    "valid credential",
+			opts:    Client().SetAuth(Credential{AuthMechanism: "PLAIN", Username: "username", Password: "password"}),
+			wantErr: "",
+		},
+		{
+			name:    "NUL character in username",
+			opts:    Client().SetAuth(Credential{AuthMechanism: "PLAIN", Username: "user\x00name", Password: "password"}),
+			wantErr: "cannot contain NUL characters",
+		},
+		{
+			name:    "NUL character in password",
+			opts:    Client().SetAuth(Credential{AuthMechanism: "PLAIN", Username: "username", Password: "pass\x00word"}),
+			wantErr: "cannot contain NUL characters",
+		},
+		{
+			name:    "NUL character in username with lowercase mechanism",
+			opts:    Client().SetAuth(Credential{AuthMechanism: "plain", Username: "user\x00name", Password: "password"}),
+			wantErr: "cannot contain NUL characters",
+		},
+		{
+			name:    "NUL character in username from URI",
+			opts:    Client().ApplyURI("mongodb://user%00name:password@localhost/?authMechanism=PLAIN"),
+			wantErr: "cannot contain NUL characters",
+		},
+		{
+			name:    "NUL character in password from URI",
+			opts:    Client().ApplyURI("mongodb://username:pass%00word@localhost/?authMechanism=PLAIN"),
+			wantErr: "cannot contain NUL characters",
+		},
+		{
+			name:    "NUL character with other mechanism is not checked",
+			opts:    Client().SetAuth(Credential{AuthMechanism: "SCRAM-SHA-256", Username: "user\x00name", Password: "pass\x00word"}),
+			wantErr: "",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.opts.Validate()
+			if tc.wantErr == "" {
+				assert.NoError(t, err, "unexpected Validate error")
+				return
+			}
+			assert.ErrorContains(t, err, tc.wantErr, "expected Validate error")
+			assert.NotContains(t, err.Error(), "\x00", "error message must not contain the credential")
+		})
+	}
 }
 
 type nonDefaultTransport struct{}
@@ -615,6 +853,15 @@ func compareTLSConfig(cfg1, cfg2 *tls.Config) bool {
 	return true
 }
 
+// errorPrefix returns the message of err up to its last ": " separator.
+func errorPrefix(err error) string {
+	msg := err.Error()
+	if i := strings.LastIndex(msg, ": "); i >= 0 {
+		return msg[:i]
+	}
+	return msg
+}
+
 func compareErrors(err1, err2 error) bool {
 	if err1 == nil && err2 == nil {
 		return true
@@ -622,6 +869,14 @@ func compareErrors(err1, err2 error) bool {
 
 	if err1 == nil || err2 == nil {
 		return false
+	}
+
+	// The operating system's description of a missing file varies by
+	// platform, so compare such errors by identity and by the text before the
+	// description.
+	if errors.Is(err1, fs.ErrNotExist) || errors.Is(err2, fs.ErrNotExist) {
+		return errors.Is(err1, fs.ErrNotExist) && errors.Is(err2, fs.ErrNotExist) &&
+			errorPrefix(err1) == errorPrefix(err2)
 	}
 
 	var ospe1, ospe2 *os.PathError
@@ -648,9 +903,7 @@ func TestApplyURI(t *testing.T) {
 			name: "ParseError",
 			uri:  "not-mongo-db-uri://",
 			wantopts: &ClientOptions{
-				err: fmt.Errorf(
-					"error parsing uri: %w",
-					errors.New(`scheme must be "mongodb" or "mongodb+srv"`)),
+				err: errors.New(`error parsing uri: invalid connection string: scheme must be "mongodb" or "mongodb+srv"`),
 			},
 		},
 		{
@@ -658,7 +911,7 @@ func TestApplyURI(t *testing.T) {
 			uri:  "mongodb://localhost/?maxStaleness=200",
 			wantopts: &ClientOptions{
 				Hosts: []string{"localhost"},
-				err:   fmt.Errorf("unknown read preference %v", ""),
+				err:   errors.New("invalid read preference"),
 			},
 		},
 		{
@@ -674,7 +927,7 @@ func TestApplyURI(t *testing.T) {
 			uri:  "mongodb://localhost/?ssl=true&sslCertificateAuthorityFile=testdata/doesntexist",
 			wantopts: &ClientOptions{
 				Hosts: []string{"localhost"},
-				err:   &os.PathError{Op: "open", Path: "testdata/doesntexist"},
+				err:   fmt.Errorf("failed to read the TLS CA file: %w", fs.ErrNotExist),
 			},
 		},
 		{
@@ -682,7 +935,7 @@ func TestApplyURI(t *testing.T) {
 			uri:  "mongodb://localhost/?ssl=true&sslClientCertificateKeyFile=testdata/doesntexist",
 			wantopts: &ClientOptions{
 				Hosts: []string{"localhost"},
-				err:   &os.PathError{Op: "open", Path: "testdata/doesntexist"},
+				err:   fmt.Errorf("failed to read the TLS client certificate key file: %w", fs.ErrNotExist),
 			},
 		},
 		{
@@ -739,7 +992,7 @@ func TestApplyURI(t *testing.T) {
 			name: "Unescaped slash in username",
 			uri:  "mongodb:///:pwd@localhost",
 			wantopts: &ClientOptions{
-				err: fmt.Errorf("error parsing uri: %w", errors.New("unescaped slash in username")),
+				err: errors.New("error parsing uri: invalid connection string: unescaped slash in username"),
 			},
 		},
 		{
@@ -1084,6 +1337,23 @@ func TestApplyURI(t *testing.T) {
 			},
 		},
 		{
+			name: "disable certificate revocation check",
+			uri:  "mongodb://localhost/?tlsDisableCertificateRevocationCheck=true",
+			wantopts: &ClientOptions{
+				Hosts:                             []string{"localhost"},
+				DisableCertificateRevocationCheck: ptrutil.Ptr[bool](true),
+				err:                               nil,
+			},
+		},
+		{
+			name: "disable certificate revocation check conflicts with tlsInsecure",
+			uri:  "mongodb://localhost/?tlsInsecure=false&tlsDisableCertificateRevocationCheck=false",
+			wantopts: &ClientOptions{
+				err: errors.New("error validating uri: " +
+					"sslInsecure/tlsInsecure cannot be used with tlsDisableCertificateRevocationCheck"),
+			},
+		},
+		{
 			name: "disable OCSP endpoint check",
 			uri:  "mongodb://localhost/?tlsDisableOCSPEndpointCheck=true",
 			wantopts: &ClientOptions{
@@ -1221,7 +1491,8 @@ func TestApplyURI(t *testing.T) {
 				Hosts: []string{"example.com"},
 				Auth: &Credential{AuthMechanism: "MONGODB-OIDC", AuthSource: "$external", AuthMechanismProperties: map[string]string{
 					"ENVIRONMENT":    "azureManagedIdentities",
-					"TOKEN_RESOURCE": "mongodb://test-cluster"}},
+					"TOKEN_RESOURCE": "mongodb://test-cluster",
+				}},
 				HTTPClient: httputil.DefaultHTTPClient,
 				err:        nil,
 			},
@@ -1233,7 +1504,8 @@ func TestApplyURI(t *testing.T) {
 				Hosts: []string{"test.mongodb.net"},
 				Auth: &Credential{AuthMechanism: "MONGODB-OIDC", AuthSource: "$external", AuthMechanismProperties: map[string]string{
 					"ENVIRONMENT":    "gcp",
-					"TOKEN_RESOURCE": "mongodb://test-cluster"}},
+					"TOKEN_RESOURCE": "mongodb://test-cluster",
+				}},
 				HTTPClient: httputil.DefaultHTTPClient,
 				err:        nil,
 			},
@@ -1243,7 +1515,7 @@ func TestApplyURI(t *testing.T) {
 			uri:  "mongodb://example.com/?authMechanismProperties=TOKEN_RESOURCE:mongodb://host1%2Chost2",
 			wantopts: &ClientOptions{
 				HTTPClient: httputil.DefaultHTTPClient,
-				err:        errors.New(`error parsing uri: invalid authMechanism property`),
+				err:        errors.New(`error parsing uri: invalid option "authMechanismProperties": each property must be a KEY:value pair`),
 			},
 		},
 	}
@@ -1274,10 +1546,218 @@ func TestApplyURI(t *testing.T) {
 				cmp.Comparer(optionsutil.Equal),
 				cmpopts.SortSlices(stringLess),
 				cmpopts.IgnoreFields(connstring.ConnString{}, "SSLClientCertificateKeyPassword"),
+				cmpopts.IgnoreFields(ClientOptions{}, "srvApplied"),
 				cmpopts.IgnoreFields(http.Client{}, "Transport"),
 			); diff != "" {
 				t.Errorf("URI did not apply correctly: (-want +got)\n%s", diff)
 			}
+		})
+	}
+}
+
+func TestValidateDisableCertificateRevocationCheck(t *testing.T) {
+	const (
+		insecureURI      = "mongodb://localhost/?tlsInsecure=%t"
+		endpointCheckURI = "mongodb://localhost/?tlsDisableOCSPEndpointCheck=%t"
+
+		insecureMsg = "sslInsecure/tlsInsecure cannot be used with tlsDisableCertificateRevocationCheck"
+		endpointMsg = "tlsDisableOCSPEndpointCheck cannot be used with tlsDisableCertificateRevocationCheck"
+	)
+
+	// Paths that connstring cannot cover, because the conflicting options are not both supplied
+	// through a URI. Validate inspects the final state, so both orderings are included.
+	conflicts := []struct {
+		name    string
+		opts    *ClientOptions
+		wantErr string
+	}{
+		{
+			name:    "setters, both true",
+			opts:    Client().SetDisableOCSPEndpointCheck(true).SetDisableCertificateRevocationCheck(true),
+			wantErr: endpointMsg,
+		},
+		{
+			// Presence is what conflicts, not the values.
+			name:    "setters, both false",
+			opts:    Client().SetDisableOCSPEndpointCheck(false).SetDisableCertificateRevocationCheck(false),
+			wantErr: endpointMsg,
+		},
+		{
+			name:    "setters, reversed order",
+			opts:    Client().SetDisableCertificateRevocationCheck(true).SetDisableOCSPEndpointCheck(false),
+			wantErr: endpointMsg,
+		},
+		{
+			name: "InsecureSkipVerify via TLSConfig",
+			opts: Client().
+				SetTLSConfig(&tls.Config{InsecureSkipVerify: true}).
+				SetDisableCertificateRevocationCheck(true),
+			wantErr: insecureMsg,
+		},
+		{
+			name:    "URI tlsInsecure=true then setter",
+			opts:    Client().ApplyURI(fmt.Sprintf(insecureURI, true)).SetDisableCertificateRevocationCheck(true),
+			wantErr: insecureMsg,
+		},
+		{
+			// tlsInsecure=false leaves InsecureSkipVerify false, so this is only detectable
+			// through the connection string.
+			name:    "URI tlsInsecure=false then setter",
+			opts:    Client().ApplyURI(fmt.Sprintf(insecureURI, false)).SetDisableCertificateRevocationCheck(true),
+			wantErr: insecureMsg,
+		},
+		{
+			name:    "setter then URI tlsInsecure=true",
+			opts:    Client().SetDisableCertificateRevocationCheck(true).ApplyURI(fmt.Sprintf(insecureURI, true)),
+			wantErr: insecureMsg,
+		},
+		{
+			name:    "URI tlsDisableOCSPEndpointCheck then setter",
+			opts:    Client().ApplyURI(fmt.Sprintf(endpointCheckURI, true)).SetDisableCertificateRevocationCheck(true),
+			wantErr: endpointMsg,
+		},
+	}
+
+	for _, tc := range conflicts {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.opts.Validate()
+			require.EqualError(t, err, tc.wantErr)
+		})
+	}
+
+	allowed := []struct {
+		name string
+		opts *ClientOptions
+	}{
+		{"option alone", Client().SetDisableCertificateRevocationCheck(true)},
+		{"option alone, set to false", Client().SetDisableCertificateRevocationCheck(false)},
+		{
+			"option with a TLSConfig that does not skip verification",
+			Client().SetTLSConfig(&tls.Config{}).SetDisableCertificateRevocationCheck(true),
+		},
+		{"option via URI alone", Client().ApplyURI("mongodb://localhost/?tlsDisableCertificateRevocationCheck=true")},
+		{"tlsInsecure alone", Client().ApplyURI(fmt.Sprintf(insecureURI, true))},
+		{"tlsDisableOCSPEndpointCheck alone", Client().ApplyURI(fmt.Sprintf(endpointCheckURI, true))},
+	}
+
+	for _, tc := range allowed {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, tc.opts.Validate(), "expected no error")
+		})
+	}
+}
+
+// TestTLSFileReadErrors verifies that a TLS file that cannot be read is
+// reported with the operating system's cause but without its path, which came
+// from the URI.
+func TestTLSFileReadErrors(t *testing.T) {
+	const secret = "SENTINELpassword1234"
+
+	unreadable := filepath.Join(t.TempDir(), secret+".pem")
+	require.NoError(t, os.WriteFile(unreadable, []byte("x"), 0o000))
+	missing := filepath.Join(t.TempDir(), secret+".pem")
+	readable := filepath.Join(t.TempDir(), "readable.pem")
+	require.NoError(t, os.WriteFile(readable, []byte("x"), 0o600))
+
+	// Opening a file without read permission succeeds on Windows and for root.
+	f, openErr := os.Open(unreadable)
+	if openErr == nil {
+		require.NoError(t, f.Close())
+	}
+	permissionsEnforced := errors.Is(openErr, fs.ErrPermission)
+
+	tests := []struct {
+		name       string
+		option     string
+		file       string
+		want       error
+		wantPrefix string
+	}{
+		{
+			name:       "missing CA file",
+			option:     "tlsCAFile",
+			file:       missing,
+			want:       fs.ErrNotExist,
+			wantPrefix: "failed to read the TLS CA file: ",
+		},
+		{
+			name:       "missing client certificate key file",
+			option:     "tlsCertificateKeyFile",
+			file:       missing,
+			want:       fs.ErrNotExist,
+			wantPrefix: "failed to read the TLS client certificate key file: ",
+		},
+		{
+			name:       "missing client certificate file",
+			option:     "tlsPrivateKeyFile=" + url.QueryEscape(readable) + "&tlsCertificateFile",
+			file:       missing,
+			want:       fs.ErrNotExist,
+			wantPrefix: "failed to read the TLS client certificate file: ",
+		},
+		{
+			name:       "missing private key file",
+			option:     "tlsCertificateFile=" + url.QueryEscape(readable) + "&tlsPrivateKeyFile",
+			file:       missing,
+			want:       fs.ErrNotExist,
+			wantPrefix: "failed to read the TLS private key file: ",
+		},
+		{
+			name:       "unreadable CA file",
+			option:     "tlsCAFile",
+			file:       unreadable,
+			want:       fs.ErrPermission,
+			wantPrefix: "failed to read the TLS CA file: ",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if test.file == unreadable && !permissionsEnforced {
+				t.Skip("file permissions are not enforced for this user or platform")
+			}
+
+			uri := "mongodb://localhost/?" + test.option + "=" + url.QueryEscape(test.file)
+			err := Client().ApplyURI(uri).Validate()
+			require.ErrorIs(t, err, test.want)
+			require.True(t, strings.HasPrefix(err.Error(), test.wantPrefix),
+				"expected %q to start with %q", err.Error(), test.wantPrefix)
+			require.NotContains(t, err.Error(), secret)
+		})
+	}
+}
+
+// TestOIDCAuthMechanismPropertyErrors verifies that an authMechanismProperties
+// key that is not valid for MONGODB-OIDC is named only if the driver knows it.
+func TestOIDCAuthMechanismPropertyErrors(t *testing.T) {
+	const secret = "SENTINELpassword1234"
+
+	tests := []struct {
+		name     string
+		property string
+		wantMsg  string
+	}{
+		{
+			name:     "known property",
+			property: "SERVICE_NAME",
+			wantMsg:  `auth mechanism property "SERVICE_NAME" is not valid for MONGODB-OIDC`,
+		},
+		{
+			name:     "unknown property",
+			property: secret,
+			wantMsg:  "auth mechanism property is not valid for MONGODB-OIDC",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := Client().SetAuth(Credential{
+				AuthMechanism: "MONGODB-OIDC",
+				AuthMechanismProperties: map[string]string{
+					"ENVIRONMENT": "test",
+					test.property: secret,
+				},
+			}).Validate()
+			require.EqualError(t, err, test.wantMsg)
 		})
 	}
 }

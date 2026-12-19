@@ -75,6 +75,13 @@ func wrapErrors(err error) error {
 		return nil
 	}
 
+	// ClientBulkWriteException is already a public error type. It unwraps to
+	// the top-level error it reports, so it must not be converted again.
+	var cbwe ClientBulkWriteException
+	if errors.As(err, &cbwe) {
+		return err
+	}
+
 	// Do not propagate the acknowledgement sentinel error. For DDL commands,
 	// (creating indexes, dropping collections, etc) acknowledgement should be
 	// ignored. For non-DDL write commands (insert, update, etc), acknowledgement
@@ -203,6 +210,9 @@ func IsTimeout(err error) bool {
 	// Check if the error chain contains any error types that can indicate
 	// timeout.
 	if errors.As(err, &topology.WaitQueueTimeoutError{}) {
+		return true
+	}
+	if errors.As(err, &timeoutError{}) {
 		return true
 	}
 	if ce := (CommandError{}); errors.As(err, &ce) && ce.IsMaxTimeMSExpiredError() {
@@ -334,6 +344,12 @@ type LabeledError interface {
 	HasErrorLabel(string) bool
 }
 
+type errorCoder interface {
+	ErrorCodes() []int
+}
+
+var _ errorCoder = ServerError(nil)
+
 // ServerError is the interface implemented by errors returned from the server. Custom implementations of this
 // interface should not be used in production.
 type ServerError interface {
@@ -364,12 +380,17 @@ func hasErrorCode(srvErr ServerError, code int) bool {
 	return false
 }
 
-var _ ServerError = CommandError{}
-var _ ServerError = WriteError{}
-var _ ServerError = WriteException{}
-var _ ServerError = BulkWriteException{}
+var (
+	_ ServerError = CommandError{}
+	_ ServerError = WriteError{}
+	_ ServerError = WriteException{}
+	_ ServerError = BulkWriteException{}
+)
 
-var _ error = ClientBulkWriteException{}
+var (
+	_ error      = ClientBulkWriteException{}
+	_ errorCoder = ClientBulkWriteException{}
+)
 
 // CommandError represents a server error during execution of a command. This can be returned by any operation.
 type CommandError struct {
@@ -786,6 +807,32 @@ type ClientBulkWriteException struct {
 	// The results of any successful operations that were performed before the error
 	// was encountered.
 	PartialResult *ClientBulkWriteResult
+
+	// wrapped is the top-level error the exception reports, retained so that
+	// errors.Is and errors.As still see it.
+	wrapped error
+}
+
+// Unwrap returns the top-level error the exception reports.
+func (bwe ClientBulkWriteException) Unwrap() error {
+	return bwe.wrapped
+}
+
+// ErrorCodes returns a list of error codes returned by the server.
+func (bwe ClientBulkWriteException) ErrorCodes() []int {
+	codes := []int{}
+
+	if bwe.WriteError != nil {
+		codes = append(codes, bwe.WriteError.Code)
+	}
+	for _, wce := range bwe.WriteConcernErrors {
+		codes = append(codes, wce.Code)
+	}
+	for _, we := range bwe.WriteErrors {
+		codes = append(codes, we.Code)
+	}
+
+	return codes
 }
 
 // Error implements the error interface.
@@ -817,6 +864,35 @@ func (bwe ClientBulkWriteException) Error() string {
 		return message + "no causes"
 	}
 	return "bulk write exception: " + strings.Join(causes, ", ")
+}
+
+var _ LabeledError = timeoutError{}
+
+// timeoutError represents an error that occurred due to a timeout.
+type timeoutError struct {
+	Wrapped error
+}
+
+// Error implements the error interface.
+func (e timeoutError) Error() string {
+	const timeoutMsg = "operation timed out"
+	if e.Wrapped == nil {
+		return timeoutMsg
+	}
+	return fmt.Sprintf("%s: %v", timeoutMsg, e.Wrapped.Error())
+}
+
+// Unwrap returns the underlying error.
+func (e timeoutError) Unwrap() error {
+	return e.Wrapped
+}
+
+// HasErrorLabel returns true if the error contains the specified label.
+func (e timeoutError) HasErrorLabel(label string) bool {
+	if le := LabeledError(nil); errors.As(e.Wrapped, &le) {
+		return le.HasErrorLabel(label)
+	}
+	return false
 }
 
 // returnResult is used to determine if a function calling processWriteError should return
@@ -900,4 +976,24 @@ func joinBatchErrors(errs []error) string {
 	fmt.Fprint(&buf, "]")
 
 	return buf.String()
+}
+
+// ErrorCodes returns the list of server error codes contained in err.
+func ErrorCodes(err error) []int {
+	if err == nil {
+		return nil
+	}
+
+	var ec errorCoder
+	// First check if the error is already wrapped (common case)
+	if errors.As(err, &ec) {
+		return ec.ErrorCodes()
+	}
+
+	// Only wrap if necessary (for internal errors)
+	if errors.As(wrapErrors(err), &ec) {
+		return ec.ErrorCodes()
+	}
+
+	return []int{}
 }

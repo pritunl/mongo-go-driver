@@ -9,12 +9,14 @@ package integration
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/pritunl/mongo-go-driver/v2/bson"
 	"github.com/pritunl/mongo-go-driver/v2/event"
 	"github.com/pritunl/mongo-go-driver/v2/internal/assert"
+	"github.com/pritunl/mongo-go-driver/v2/internal/assert/assertbson"
 	"github.com/pritunl/mongo-go-driver/v2/internal/integration/mtest"
 	"github.com/pritunl/mongo-go-driver/v2/internal/require"
 	"github.com/pritunl/mongo-go-driver/v2/mongo"
@@ -22,6 +24,7 @@ import (
 	"github.com/pritunl/mongo-go-driver/v2/mongo/writeconcern"
 	"github.com/pritunl/mongo-go-driver/v2/x/bsonx/bsoncore"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/drivertest"
+	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/xoptions"
 )
 
 const (
@@ -32,14 +35,12 @@ const (
 	errorModifiedID             = 66
 )
 
-var (
-	// impossibleWc is a write concern that can't be satisfied and is used to test write concern errors
-	// for various operations. It includes a timeout because legacy servers will wait for all W nodes to respond,
-	// causing tests to hang.
-	impossibleWc = &writeconcern.WriteConcern{
-		W: 30,
-	}
-)
+// impossibleWc is a write concern that can't be satisfied and is used to test write concern errors
+// for various operations. It includes a timeout because legacy servers will wait for all W nodes to respond,
+// causing tests to hang.
+var impossibleWc = &writeconcern.WriteConcern{
+	W: 30,
+}
 
 func TestCollection(t *testing.T) {
 	mt := mtest.New(t, mtest.NewOptions().CreateClient(false))
@@ -49,13 +50,13 @@ func TestCollection(t *testing.T) {
 			id := bson.NewObjectID()
 			doc := bson.D{{"_id", id}, {"x", 1}}
 			res, err := mt.Coll.InsertOne(context.Background(), doc)
-			assert.Nil(mt, err, "InsertOne error: %v", err)
+			require.NoError(mt, err, "InsertOne error: %v", err)
 			assert.Equal(mt, id, res.InsertedID, "expected inserted ID %v, got %v", id, res.InsertedID)
 		})
 		mt.Run("write error", func(mt *mtest.T) {
 			doc := bson.D{{"_id", 1}}
 			_, err := mt.Coll.InsertOne(context.Background(), doc)
-			assert.Nil(mt, err, "InsertOne error: %v", err)
+			require.NoError(mt, err, "InsertOne error: %v", err)
 
 			_, err = mt.Coll.InsertOne(context.Background(), doc)
 			we, ok := err.(mongo.WriteException)
@@ -104,13 +105,13 @@ func TestCollection(t *testing.T) {
 				mt.Run(testCase.name, func(mt *mtest.T) {
 					doc := bson.D{{"x", 1}}
 					_, err := mt.Coll.InsertOne(context.Background(), doc, testCase.opts...)
-					assert.Nil(mt, err, "InsertOne error: %v", err)
+					require.NoError(mt, err, "InsertOne error: %v", err)
 					optName := "bypassDocumentValidation"
 					evt := mt.GetStartedEvent()
 
 					val, err := evt.Command.LookupErr(optName)
 					if testCase.expectOptionSet {
-						assert.Nil(mt, err, "expected %v to be set but got: %v", optName, err)
+						require.NoError(mt, err, "expected %v to be set but got: %v", optName, err)
 						assert.True(mt, val.Boolean(), "expected %v to be true but got: %v", optName, val.Boolean())
 						return
 					}
@@ -134,7 +135,7 @@ func TestCollection(t *testing.T) {
 			}
 
 			res, err := mt.Coll.InsertMany(context.Background(), docs)
-			assert.Nil(mt, err, "InsertMany error: %v", err)
+			require.NoError(mt, err, "InsertMany error: %v", err)
 			assert.Equal(mt, 3, len(res.InsertedIDs), "expected 3 inserted IDs, got %v", len(res.InsertedIDs))
 			assert.Equal(mt, want1, res.InsertedIDs[0], "expected inserted ID %v, got %v", want1, res.InsertedIDs[0])
 			assert.NotNil(mt, res.InsertedIDs[1], "expected ID but got nil")
@@ -163,7 +164,7 @@ func TestCollection(t *testing.T) {
 			}
 			assert.True(mt, total > 16*megabyte, "expected total greater than 16mb but got %v", total)
 			res, err := mt.Coll.InsertMany(context.Background(), docs)
-			assert.Nil(mt, err, "InsertMany error: %v", err)
+			require.NoError(mt, err, "InsertMany error: %v", err)
 			assert.Equal(mt, numDocs, len(res.InsertedIDs), "expected %v inserted IDs, got %v", numDocs, len(res.InsertedIDs))
 		})
 		mt.Run("large document batches", func(mt *mtest.T) {
@@ -171,7 +172,7 @@ func TestCollection(t *testing.T) {
 
 			docs := []any{create16MBDocument(mt), create16MBDocument(mt), create16MBDocument(mt)}
 			_, err := mt.Coll.InsertMany(context.Background(), docs)
-			assert.Nil(mt, err, "InsertMany error: %v", err)
+			require.NoError(mt, err, "InsertMany error: %v", err)
 			evt := mt.GetStartedEvent()
 			assert.Equal(mt, "insert", evt.CommandName, "expected 'insert' event, got '%v'", evt.CommandName)
 			evt = mt.GetStartedEvent()
@@ -197,7 +198,7 @@ func TestCollection(t *testing.T) {
 			for _, tc := range testCases {
 				mt.Run(tc.name, func(mt *mtest.T) {
 					_, err := mt.Coll.InsertMany(context.Background(), docs)
-					assert.Nil(mt, err, "InsertMany error: %v", err)
+					require.NoError(mt, err, "InsertMany error: %v", err)
 					_, err = mt.Coll.InsertMany(context.Background(), docs, options.InsertMany().SetOrdered(tc.ordered))
 
 					we, ok := err.(mongo.BulkWriteException)
@@ -257,6 +258,96 @@ func TestCollection(t *testing.T) {
 				})
 			}
 		})
+		// The server typically returns write errors for an unordered insert in
+		// ascending "index" order. However, in rare cases, the server may
+		// return write errors indexes not in ascending order. Use a mock
+		// deployment to create server responses where the write error indexes
+		// are not in ascending order.
+		//
+		// See GODRIVER-4096 for more background.
+		mt.RunOpts("out-of-order write errors", mtest.NewOptions().ClientType(mtest.Mock), func(mt *mtest.T) {
+			testCases := []struct {
+				name        string
+				docs        []any
+				response    bson.D
+				wantErrs    int
+				wantInserts []any
+			}{
+				{
+					// Before the fix, this response caused a panic. Note the
+					// "writeErrors.index" values are not in ascending order.
+					name: "all documents fail",
+					docs: []any{
+						bson.D{{"_id", int32(0)}},
+						bson.D{{"_id", int32(1)}},
+					},
+					response: bson.D{
+						{"ok", 1},
+						{"n", 0},
+						{"writeErrors", bson.A{
+							bson.D{{"index", 1}, {"code", errorDuplicateKey}, {"errmsg", "duplicate key error"}},
+							bson.D{{"index", 0}, {"code", errorDuplicateKey}, {"errmsg", "duplicate key error"}},
+						}},
+					},
+					wantErrs:    2,
+					wantInserts: []any{},
+				},
+				{
+					// Before the fix, this removed the wrong IDs from the
+					// result without panicking. Note the "writeErrors.index"
+					// values are not in ascending order.
+					name: "some documents fail",
+					docs: []any{
+						bson.D{{"_id", int32(0)}},
+						bson.D{{"_id", int32(1)}},
+						bson.D{{"_id", int32(2)}},
+						bson.D{{"_id", int32(3)}},
+						bson.D{{"_id", int32(4)}},
+					},
+					response: bson.D{
+						{"ok", 1},
+						{"n", 3},
+						{"writeErrors", bson.A{
+							bson.D{{"index", 3}, {"code", errorDuplicateKey}, {"errmsg", "duplicate key error"}},
+							bson.D{{"index", 1}, {"code", errorDuplicateKey}, {"errmsg", "duplicate key error"}},
+						}},
+					},
+					wantErrs:    2,
+					wantInserts: []any{int32(0), int32(2), int32(4)},
+				},
+			}
+
+			for _, tc := range testCases {
+				mt.Run(tc.name, func(mt *mtest.T) {
+					mt.AddMockResponses(tc.response)
+
+					res, err := mt.Coll.InsertMany(
+						context.Background(),
+						tc.docs,
+						options.InsertMany().SetOrdered(false),
+					)
+
+					var bwe mongo.BulkWriteException
+					require.True(
+						mt,
+						errors.As(err, &bwe),
+						"expected error to be a mongo.BulkWriteException, got %#v",
+						err,
+					)
+					assert.Len(
+						mt,
+						bwe.WriteErrors,
+						tc.wantErrs,
+						"expected %v write errors, got %v",
+						tc.wantErrs,
+						len(bwe.WriteErrors),
+					)
+
+					require.NotNil(mt, res, "expected a non-nil result")
+					assert.Equal(mt, tc.wantInserts, res.InsertedIDs, "expected inserted IDs to match")
+				})
+			}
+		})
 		mt.Run("writeError index", func(mt *mtest.T) {
 			mt.Parallel()
 
@@ -297,20 +388,20 @@ func TestCollection(t *testing.T) {
 		mt.Run("found", func(mt *mtest.T) {
 			initCollection(mt, mt.Coll)
 			res, err := mt.Coll.DeleteOne(context.Background(), bson.D{{"x", 1}})
-			assert.Nil(mt, err, "DeleteOne error: %v", err)
+			require.NoError(mt, err, "DeleteOne error: %v", err)
 			assert.Equal(mt, int64(1), res.DeletedCount, "expected DeletedCount 1, got %v", res.DeletedCount)
 		})
 		mt.Run("not found", func(mt *mtest.T) {
 			initCollection(mt, mt.Coll)
 			res, err := mt.Coll.DeleteOne(context.Background(), bson.D{{"x", 0}})
-			assert.Nil(mt, err, "DeleteOne error: %v", err)
+			require.NoError(mt, err, "DeleteOne error: %v", err)
 			assert.Equal(mt, int64(0), res.DeletedCount, "expected DeletedCount 0, got %v", res.DeletedCount)
 		})
 		mt.RunOpts("not found with options", mtest.NewOptions().MinServerVersion("3.4"), func(mt *mtest.T) {
 			initCollection(mt, mt.Coll)
 			opts := options.DeleteOne().SetCollation(&options.Collation{Locale: "en_US"})
 			res, err := mt.Coll.DeleteOne(context.Background(), bson.D{{"x", 0}}, opts)
-			assert.Nil(mt, err, "DeleteOne error: %v", err)
+			require.NoError(mt, err, "DeleteOne error: %v", err)
 			assert.Equal(mt, int64(0), res.DeletedCount, "expected DeletedCount 0, got %v", res.DeletedCount)
 		})
 		mt.RunOpts("write error", mtest.NewOptions().MaxServerVersion("5.0.7"), func(mt *mtest.T) {
@@ -335,7 +426,7 @@ func TestCollection(t *testing.T) {
 			// 2.6 returns right away if the document doesn't exist
 			filter := bson.D{{"x", 1}}
 			_, err := mt.Coll.InsertOne(context.Background(), filter)
-			assert.Nil(mt, err, "InsertOne error: %v", err)
+			require.NoError(mt, err, "InsertOne error: %v", err)
 
 			mt.CloneCollection(options.Collection().SetWriteConcern(impossibleWc))
 			_, err = mt.Coll.DeleteOne(context.Background(), filter)
@@ -349,11 +440,11 @@ func TestCollection(t *testing.T) {
 			_, err := indexView.CreateOne(context.Background(), mongo.IndexModel{
 				Keys: bson.D{{"x", 1}},
 			})
-			assert.Nil(mt, err, "CreateOne error: %v", err)
+			require.NoError(mt, err, "CreateOne error: %v", err)
 
 			opts := options.DeleteOne().SetHint(bson.M{"x": 1})
 			res, err := mt.Coll.DeleteOne(context.Background(), bson.D{{"x", 1}}, opts)
-			assert.Nil(mt, err, "DeleteOne error: %v", err)
+			require.NoError(mt, err, "DeleteOne error: %v", err)
 			assert.Equal(mt, int64(1), res.DeletedCount, "expected DeletedCount 1, got %v", res.DeletedCount)
 		})
 		mt.RunOpts("multikey map index", mtest.NewOptions().MinServerVersion("4.4"), func(mt *mtest.T) {
@@ -366,20 +457,20 @@ func TestCollection(t *testing.T) {
 		mt.Run("found", func(mt *mtest.T) {
 			initCollection(mt, mt.Coll)
 			res, err := mt.Coll.DeleteMany(context.Background(), bson.D{{"x", bson.D{{"$gte", 3}}}})
-			assert.Nil(mt, err, "DeleteMany error: %v", err)
+			require.NoError(mt, err, "DeleteMany error: %v", err)
 			assert.Equal(mt, int64(3), res.DeletedCount, "expected DeletedCount 3, got %v", res.DeletedCount)
 		})
 		mt.Run("not found", func(mt *mtest.T) {
 			initCollection(mt, mt.Coll)
 			res, err := mt.Coll.DeleteMany(context.Background(), bson.D{{"x", bson.D{{"$lt", 1}}}})
-			assert.Nil(mt, err, "DeleteMany error: %v", err)
+			require.NoError(mt, err, "DeleteMany error: %v", err)
 			assert.Equal(mt, int64(0), res.DeletedCount, "expected DeletedCount 0, got %v", res.DeletedCount)
 		})
 		mt.RunOpts("not found with options", mtest.NewOptions().MinServerVersion("3.4"), func(mt *mtest.T) {
 			initCollection(mt, mt.Coll)
 			opts := options.DeleteMany().SetCollation(&options.Collation{Locale: "en_US"})
 			res, err := mt.Coll.DeleteMany(context.Background(), bson.D{{"x", bson.D{{"$lt", 1}}}}, opts)
-			assert.Nil(mt, err, "DeleteMany error: %v", err)
+			require.NoError(mt, err, "DeleteMany error: %v", err)
 			assert.Equal(mt, int64(0), res.DeletedCount, "expected DeletedCount 0, got %v", res.DeletedCount)
 		})
 		mt.RunOpts("write error", mtest.NewOptions().MaxServerVersion("5.0.7"), func(mt *mtest.T) {
@@ -404,7 +495,7 @@ func TestCollection(t *testing.T) {
 			// 2.6 server returns right away if the document doesn't exist
 			filter := bson.D{{"x", 1}}
 			_, err := mt.Coll.InsertOne(context.Background(), filter)
-			assert.Nil(mt, err, "InsertOne error: %v", err)
+			require.NoError(mt, err, "InsertOne error: %v", err)
 
 			mt.CloneCollection(options.Collection().SetWriteConcern(impossibleWc))
 			_, err = mt.Coll.DeleteMany(context.Background(), filter)
@@ -418,11 +509,11 @@ func TestCollection(t *testing.T) {
 			_, err := indexView.CreateOne(context.Background(), mongo.IndexModel{
 				Keys: bson.D{{"x", 1}},
 			})
-			assert.Nil(mt, err, "index CreateOne error: %v", err)
+			require.NoError(mt, err, "index CreateOne error: %v", err)
 
 			opts := options.DeleteOne().SetHint(bson.M{"x": 1})
 			res, err := mt.Coll.DeleteOne(context.Background(), bson.D{{"x", 1}}, opts)
-			assert.Nil(mt, err, "DeleteOne error: %v", err)
+			require.NoError(mt, err, "DeleteOne error: %v", err)
 			assert.Equal(mt, int64(1), res.DeletedCount, "expected DeletedCount 1, got %v", res.DeletedCount)
 		})
 		mt.RunOpts("multikey map index", mtest.NewOptions().MinServerVersion("4.4"), func(mt *mtest.T) {
@@ -442,7 +533,7 @@ func TestCollection(t *testing.T) {
 			update := bson.D{{"$inc", bson.D{{"x", 1}}}}
 
 			res, err := mt.Coll.UpdateOne(context.Background(), filter, update)
-			assert.Nil(mt, err, "UpdateOne error: %v", err)
+			require.NoError(mt, err, "UpdateOne error: %v", err)
 			assert.Equal(mt, int64(1), res.MatchedCount, "expected matched count 1, got %v", res.MatchedCount)
 			assert.Equal(mt, int64(1), res.ModifiedCount, "expected matched count 1, got %v", res.ModifiedCount)
 			assert.Nil(mt, res.UpsertedID, "expected upserted ID nil, got %v", res.UpsertedID)
@@ -453,7 +544,7 @@ func TestCollection(t *testing.T) {
 			update := bson.D{{"$inc", bson.D{{"x", 1}}}}
 
 			res, err := mt.Coll.UpdateOne(context.Background(), filter, update)
-			assert.Nil(mt, err, "UpdateOne error: %v", err)
+			require.NoError(mt, err, "UpdateOne error: %v", err)
 			assert.Equal(mt, int64(0), res.MatchedCount, "expected matched count 0, got %v", res.MatchedCount)
 			assert.Equal(mt, int64(0), res.ModifiedCount, "expected matched count 0, got %v", res.ModifiedCount)
 			assert.Nil(mt, res.UpsertedID, "expected upserted ID nil, got %v", res.UpsertedID)
@@ -464,7 +555,7 @@ func TestCollection(t *testing.T) {
 			update := bson.D{{"$inc", bson.D{{"x", 1}}}}
 
 			res, err := mt.Coll.UpdateOne(context.Background(), filter, update, options.UpdateOne().SetUpsert(true))
-			assert.Nil(mt, err, "UpdateOne error: %v", err)
+			require.NoError(mt, err, "UpdateOne error: %v", err)
 			assert.Equal(mt, int64(0), res.MatchedCount, "expected matched count 0, got %v", res.MatchedCount)
 			assert.Equal(mt, int64(0), res.ModifiedCount, "expected matched count 0, got %v", res.ModifiedCount)
 			assert.NotNil(mt, res.UpsertedID, "expected upserted ID, got nil")
@@ -473,7 +564,7 @@ func TestCollection(t *testing.T) {
 			filter := bson.D{{"_id", "foo"}}
 			update := bson.D{{"$set", bson.D{{"_id", 3.14159}}}}
 			_, err := mt.Coll.InsertOne(context.Background(), filter)
-			assert.Nil(mt, err, "InsertOne error: %v", err)
+			require.NoError(mt, err, "InsertOne error: %v", err)
 
 			_, err = mt.Coll.UpdateOne(context.Background(), filter, update)
 			we, ok := err.(mongo.WriteException)
@@ -488,7 +579,7 @@ func TestCollection(t *testing.T) {
 			filter := bson.D{{"_id", "foo"}}
 			update := bson.D{{"$set", bson.D{{"pi", 3.14159}}}}
 			_, err := mt.Coll.InsertOne(context.Background(), filter)
-			assert.Nil(mt, err, "InsertOne error: %v", err)
+			require.NoError(mt, err, "InsertOne error: %v", err)
 
 			mt.CloneCollection(options.Collection().SetWriteConcern(impossibleWc))
 			_, err = mt.Coll.UpdateOne(context.Background(), filter, update)
@@ -501,7 +592,7 @@ func TestCollection(t *testing.T) {
 			// a slice/array
 			doc := bson.D{{"$set", bson.D{{"x", 2}}}}
 			docBytes, err := bson.Marshal(doc)
-			assert.Nil(mt, err, "Marshal error: %v", err)
+			require.NoError(mt, err, "Marshal error: %v", err)
 
 			testCases := []struct {
 				name   string
@@ -516,10 +607,10 @@ func TestCollection(t *testing.T) {
 				mt.Run(tc.name, func(mt *mtest.T) {
 					filter := bson.D{{"x", 1}}
 					_, err := mt.Coll.InsertOne(context.Background(), filter)
-					assert.Nil(mt, err, "InsertOne error: %v", err)
+					require.NoError(mt, err, "InsertOne error: %v", err)
 
 					res, err := mt.Coll.UpdateOne(context.Background(), filter, tc.update)
-					assert.Nil(mt, err, "UpdateOne error: %v", err)
+					require.NoError(mt, err, "UpdateOne error: %v", err)
 					assert.Equal(mt, int64(1), res.MatchedCount, "expected matched count 1, got %v", res.MatchedCount)
 					assert.Equal(mt, int64(1), res.ModifiedCount, "expected modified count 1, got %v", res.ModifiedCount)
 				})
@@ -548,12 +639,12 @@ func TestCollection(t *testing.T) {
 				mt.Run(tc.name, func(mt *mtest.T) {
 					doc := bson.D{{"_id", tc.id}, {"x", 1}}
 					_, err := mt.Coll.InsertOne(context.Background(), doc)
-					assert.Nil(mt, err, "InsertOne error: %v", err)
+					require.NoError(mt, err, "InsertOne error: %v", err)
 
 					update := bson.D{{"$inc", bson.D{{"x", 1}}}}
 
 					res, err := mt.Coll.UpdateByID(context.Background(), tc.id, update)
-					assert.Nil(mt, err, "UpdateByID error: %v", err)
+					require.NoError(mt, err, "UpdateByID error: %v", err)
 					assert.Equal(mt, int64(1), res.MatchedCount, "expected matched count 1, got %v", res.MatchedCount)
 					assert.Equal(mt, int64(1), res.ModifiedCount, "expected modified count 1, got %v", res.ModifiedCount)
 					assert.Nil(mt, res.UpsertedID, "expected upserted ID nil, got %v", res.UpsertedID)
@@ -564,12 +655,12 @@ func TestCollection(t *testing.T) {
 			id := bson.NewObjectID()
 			doc := bson.D{{"_id", id}, {"x", 1}}
 			_, err := mt.Coll.InsertOne(context.Background(), doc)
-			assert.Nil(mt, err, "InsertOne error: %v", err)
+			require.NoError(mt, err, "InsertOne error: %v", err)
 
 			update := bson.D{{"$inc", bson.D{{"x", 1}}}}
 
 			res, err := mt.Coll.UpdateByID(context.Background(), 0, update)
-			assert.Nil(mt, err, "UpdateByID error: %v", err)
+			require.NoError(mt, err, "UpdateByID error: %v", err)
 			assert.Equal(mt, int64(0), res.MatchedCount, "expected matched count 0, got %v", res.MatchedCount)
 			assert.Equal(mt, int64(0), res.ModifiedCount, "expected modified count 0, got %v", res.ModifiedCount)
 			assert.Nil(mt, res.UpsertedID, "expected upserted ID nil, got %v", res.UpsertedID)
@@ -577,13 +668,13 @@ func TestCollection(t *testing.T) {
 		mt.Run("upsert", func(mt *mtest.T) {
 			doc := bson.D{{"_id", bson.NewObjectID()}, {"x", 1}}
 			_, err := mt.Coll.InsertOne(context.Background(), doc)
-			assert.Nil(mt, err, "InsertOne error: %v", err)
+			require.NoError(mt, err, "InsertOne error: %v", err)
 
 			update := bson.D{{"$inc", bson.D{{"x", 1}}}}
 
 			id := "blah"
 			res, err := mt.Coll.UpdateByID(context.Background(), id, update, options.UpdateOne().SetUpsert(true))
-			assert.Nil(mt, err, "UpdateByID error: %v", err)
+			require.NoError(mt, err, "UpdateByID error: %v", err)
 			assert.Equal(mt, int64(0), res.MatchedCount, "expected matched count 0, got %v", res.MatchedCount)
 			assert.Equal(mt, int64(0), res.ModifiedCount, "expected modified count 0, got %v", res.ModifiedCount)
 			assert.Equal(mt, res.UpsertedID, id, "expected upserted ID %v, got %v", id, res.UpsertedID)
@@ -592,7 +683,7 @@ func TestCollection(t *testing.T) {
 			id := "foo"
 			update := bson.D{{"$set", bson.D{{"_id", 3.14159}}}}
 			_, err := mt.Coll.InsertOne(context.Background(), bson.D{{"_id", id}})
-			assert.Nil(mt, err, "InsertOne error: %v", err)
+			require.NoError(mt, err, "InsertOne error: %v", err)
 
 			_, err = mt.Coll.UpdateByID(context.Background(), id, update)
 			se, ok := err.(mongo.ServerError)
@@ -604,7 +695,7 @@ func TestCollection(t *testing.T) {
 			id := "foo"
 			update := bson.D{{"$set", bson.D{{"pi", 3.14159}}}}
 			_, err := mt.Coll.InsertOne(context.Background(), bson.D{{"_id", id}})
-			assert.Nil(mt, err, "InsertOne error: %v", err)
+			require.NoError(mt, err, "InsertOne error: %v", err)
 
 			mt.CloneCollection(options.Collection().SetWriteConcern(impossibleWc))
 			_, err = mt.Coll.UpdateByID(context.Background(), id, update)
@@ -624,7 +715,7 @@ func TestCollection(t *testing.T) {
 			update := bson.D{{"$inc", bson.D{{"x", 1}}}}
 
 			res, err := mt.Coll.UpdateMany(context.Background(), filter, update)
-			assert.Nil(mt, err, "UpdateMany error: %v", err)
+			require.NoError(mt, err, "UpdateMany error: %v", err)
 			assert.Equal(mt, int64(3), res.MatchedCount, "expected matched count 3, got %v", res.MatchedCount)
 			assert.Equal(mt, int64(3), res.ModifiedCount, "expected modified count 3, got %v", res.ModifiedCount)
 			assert.Nil(mt, res.UpsertedID, "expected upserted ID nil, got %v", res.UpsertedID)
@@ -635,7 +726,7 @@ func TestCollection(t *testing.T) {
 			update := bson.D{{"$inc", bson.D{{"x", 1}}}}
 
 			res, err := mt.Coll.UpdateMany(context.Background(), filter, update)
-			assert.Nil(mt, err, "UpdateMany error: %v", err)
+			require.NoError(mt, err, "UpdateMany error: %v", err)
 			assert.Equal(mt, int64(0), res.MatchedCount, "expected matched count 0, got %v", res.MatchedCount)
 			assert.Equal(mt, int64(0), res.ModifiedCount, "expected modified count 0, got %v", res.ModifiedCount)
 			assert.Nil(mt, res.UpsertedID, "expected upserted ID nil, got %v", res.UpsertedID)
@@ -646,7 +737,7 @@ func TestCollection(t *testing.T) {
 			update := bson.D{{"$inc", bson.D{{"x", 1}}}}
 
 			res, err := mt.Coll.UpdateMany(context.Background(), filter, update, options.UpdateMany().SetUpsert(true))
-			assert.Nil(mt, err, "UpdateMany error: %v", err)
+			require.NoError(mt, err, "UpdateMany error: %v", err)
 			assert.Equal(mt, int64(0), res.MatchedCount, "expected matched count 0, got %v", res.MatchedCount)
 			assert.Equal(mt, int64(0), res.ModifiedCount, "expected modified count 0, got %v", res.ModifiedCount)
 			assert.NotNil(mt, res.UpsertedID, "expected upserted ID, got nil")
@@ -655,7 +746,7 @@ func TestCollection(t *testing.T) {
 			filter := bson.D{{"_id", "foo"}}
 			update := bson.D{{"$set", bson.D{{"_id", 3.14159}}}}
 			_, err := mt.Coll.InsertOne(context.Background(), filter)
-			assert.Nil(mt, err, "InsertOne error: %v", err)
+			require.NoError(mt, err, "InsertOne error: %v", err)
 
 			_, err = mt.Coll.UpdateMany(context.Background(), filter, update)
 			we, ok := err.(mongo.WriteException)
@@ -670,7 +761,7 @@ func TestCollection(t *testing.T) {
 			filter := bson.D{{"_id", "foo"}}
 			update := bson.D{{"$set", bson.D{{"pi", 3.14159}}}}
 			_, err := mt.Coll.InsertOne(context.Background(), filter)
-			assert.Nil(mt, err, "InsertOne error: %v", err)
+			require.NoError(mt, err, "InsertOne error: %v", err)
 
 			mt.CloneCollection(options.Collection().SetWriteConcern(impossibleWc))
 			_, err = mt.Coll.UpdateMany(context.Background(), filter, update)
@@ -686,7 +777,7 @@ func TestCollection(t *testing.T) {
 			replacement := bson.D{{"y", 1}}
 
 			res, err := mt.Coll.ReplaceOne(context.Background(), filter, replacement)
-			assert.Nil(mt, err, "ReplaceOne error: %v", err)
+			require.NoError(mt, err, "ReplaceOne error: %v", err)
 			assert.Equal(mt, int64(1), res.MatchedCount, "expected matched count 1, got %v", res.MatchedCount)
 			assert.Equal(mt, int64(1), res.ModifiedCount, "expected modified count 1, got %v", res.ModifiedCount)
 			assert.Nil(mt, res.UpsertedID, "expected upserted ID nil, got %v", res.UpsertedID)
@@ -697,7 +788,7 @@ func TestCollection(t *testing.T) {
 			replacement := bson.D{{"y", 1}}
 
 			res, err := mt.Coll.ReplaceOne(context.Background(), filter, replacement)
-			assert.Nil(mt, err, "ReplaceOne error: %v", err)
+			require.NoError(mt, err, "ReplaceOne error: %v", err)
 			assert.Equal(mt, int64(0), res.MatchedCount, "expected matched count 0, got %v", res.MatchedCount)
 			assert.Equal(mt, int64(0), res.ModifiedCount, "expected modified count 0, got %v", res.ModifiedCount)
 			assert.Nil(mt, res.UpsertedID, "expected upserted ID nil, got %v", res.UpsertedID)
@@ -708,7 +799,7 @@ func TestCollection(t *testing.T) {
 			replacement := bson.D{{"y", 1}}
 
 			res, err := mt.Coll.ReplaceOne(context.Background(), filter, replacement, options.Replace().SetUpsert(true))
-			assert.Nil(mt, err, "ReplaceOne error: %v", err)
+			require.NoError(mt, err, "ReplaceOne error: %v", err)
 			assert.Equal(mt, int64(0), res.MatchedCount, "expected matched count 0, got %v", res.MatchedCount)
 			assert.Equal(mt, int64(0), res.ModifiedCount, "expected modified count 0, got %v", res.ModifiedCount)
 			assert.NotNil(mt, res.UpsertedID, "expected upserted ID, got nil")
@@ -717,7 +808,7 @@ func TestCollection(t *testing.T) {
 			filter := bson.D{{"_id", "foo"}}
 			replacement := bson.D{{"_id", 3.14159}}
 			_, err := mt.Coll.InsertOne(context.Background(), filter)
-			assert.Nil(mt, err, "InsertOne error: %v", err)
+			require.NoError(mt, err, "InsertOne error: %v", err)
 
 			_, err = mt.Coll.ReplaceOne(context.Background(), filter, replacement)
 			we, ok := err.(mongo.WriteException)
@@ -733,7 +824,7 @@ func TestCollection(t *testing.T) {
 			filter := bson.D{{"_id", "foo"}}
 			replacement := bson.D{{"pi", 3.14159}}
 			_, err := mt.Coll.InsertOne(context.Background(), filter)
-			assert.Nil(mt, err, "InsertOne error: %v", err)
+			require.NoError(mt, err, "InsertOne error: %v", err)
 
 			mt.CloneCollection(options.Collection().SetWriteConcern(impossibleWc))
 			_, err = mt.Coll.ReplaceOne(context.Background(), filter, replacement)
@@ -754,7 +845,7 @@ func TestCollection(t *testing.T) {
 				bson.D{{"$sort", bson.D{{"x", 1}}}},
 			}
 			cursor, err := mt.Coll.Aggregate(context.Background(), pipeline)
-			assert.Nil(mt, err, "Aggregate error: %v", err)
+			require.NoError(mt, err, "Aggregate error: %v", err)
 
 			for i := 2; i < 5; i++ {
 				assert.True(mt, cursor.Next(context.Background()), "expected Next true, got false (i=%v)", i)
@@ -762,7 +853,7 @@ func TestCollection(t *testing.T) {
 				assert.Equal(mt, 1, len(elems), "expected doc with 1 element, got %v", cursor.Current)
 
 				num, err := cursor.Current.LookupErr("x")
-				assert.Nil(mt, err, "x not found in document %v", cursor.Current)
+				require.NoError(mt, err, "x not found in document %v", cursor.Current)
 				assert.Equal(mt, bson.TypeInt32, num.Type, "expected 'x' type %v, got %v", bson.TypeInt32, num.Type)
 				assert.Equal(mt, int32(i), num.Int32(), "expected x value %v, got %v", i, num.Int32())
 			}
@@ -814,14 +905,14 @@ func TestCollection(t *testing.T) {
 			// Run aggregate with custom options set.
 			mt.ClearEvents()
 			_, err := mt.Coll.Aggregate(context.Background(), mongo.Pipeline{}, opts)
-			assert.Nil(mt, err, "Aggregate error: %v", err)
+			require.NoError(mt, err, "Aggregate error: %v", err)
 
 			// Assert that custom option is passed to the aggregate expression.
 			evt := mt.GetStartedEvent()
 			assert.Equal(mt, "aggregate", evt.CommandName, "expected command 'aggregate' got, %q", evt.CommandName)
 
 			aduVal, err := evt.Command.LookupErr("allowDiskUse")
-			assert.Nil(mt, err, "expected field 'allowDiskUse' in started command not found")
+			require.NoError(mt, err, "expected field 'allowDiskUse' in started command not found")
 			adu, ok := aduVal.BooleanOK()
 			assert.True(mt, ok, "expected field 'allowDiskUse' to be boolean, got %v", aduVal.Type.String())
 			assert.True(mt, adu, "expected field 'allowDiskUse' to be true, got false")
@@ -840,8 +931,12 @@ func TestCollection(t *testing.T) {
 				{"filter", bson.D{{"x", bson.D{{"$gt", 2}}}}, nil, 3, mtest.NewOptions()},
 				{"limit", bson.D{}, options.Count().SetLimit(3), 3, mtest.NewOptions()},
 				{"skip", bson.D{}, options.Count().SetSkip(3), 2, mtest.NewOptions()},
-				{"single key map hint", bson.D{}, options.Count().SetHint(bson.M{"x": 1}), 5,
-					mtest.NewOptions().MinServerVersion("3.6")},
+				{
+					"single key map hint",
+					bson.D{},
+					options.Count().SetHint(bson.M{"x": 1}), 5,
+					mtest.NewOptions().MinServerVersion("3.6"),
+				},
 			}
 			for _, tc := range testCases {
 				mt.RunOpts(tc.name, tc.testOpts, func(mt *mtest.T) {
@@ -850,10 +945,10 @@ func TestCollection(t *testing.T) {
 					_, err := indexView.CreateOne(context.Background(), mongo.IndexModel{
 						Keys: bson.D{{"x", 1}},
 					})
-					assert.Nil(mt, err, "CreateOne error: %v", err)
+					require.NoError(mt, err, "CreateOne error: %v", err)
 
 					count, err := mt.Coll.CountDocuments(context.Background(), tc.filter, tc.opts)
-					assert.Nil(mt, err, "CountDocuments error: %v", err)
+					require.NoError(mt, err, "CountDocuments error: %v", err)
 					assert.Equal(mt, tc.count, count, "expected count %v, got %v", tc.count, count)
 				})
 			}
@@ -877,7 +972,7 @@ func TestCollection(t *testing.T) {
 			mt.Run(tc.name, func(mt *mtest.T) {
 				initCollection(mt, mt.Coll)
 				count, err := mt.Coll.EstimatedDocumentCount(context.Background(), tc.opts)
-				assert.Nil(mt, err, "EstimatedDocumentCount error: %v", err)
+				require.NoError(mt, err, "EstimatedDocumentCount error: %v", err)
 				assert.Equal(mt, tc.count, count, "expected count %v, got %v", tc.count, count)
 			})
 		}
@@ -931,12 +1026,12 @@ func TestCollection(t *testing.T) {
 		mt.Run("found", func(mt *mtest.T) {
 			initCollection(mt, mt.Coll)
 			cursor, err := mt.Coll.Find(context.Background(), bson.D{}, options.Find().SetSort(bson.D{{"x", 1}}))
-			assert.Nil(mt, err, "Find error: %v", err)
+			require.NoError(mt, err, "Find error: %v", err)
 
 			results := make([]int, 0, 5)
 			for cursor.Next(context.Background()) {
 				x, err := cursor.Current.LookupErr("x")
-				assert.Nil(mt, err, "x not found in document %v", cursor.Current)
+				require.NoError(mt, err, "x not found in document %v", cursor.Current)
 				assert.Equal(mt, bson.TypeInt32, x.Type, "expected x type %v, got %v", bson.TypeInt32, x.Type)
 				results = append(results, int(x.Int32()))
 			}
@@ -948,21 +1043,21 @@ func TestCollection(t *testing.T) {
 			initCollection(mt, mt.Coll)
 			for _, batchSize := range []int32{2, 3, 4} {
 				cursor, err := mt.Coll.Find(context.Background(), bson.D{}, options.Find().SetLimit(3).SetBatchSize(batchSize))
-				assert.Nil(mt, err, "Find error: %v", err)
+				require.NoError(mt, err, "Find error: %v", err)
 
 				numReceived := 0
 				for cursor.Next(context.Background()) {
 					numReceived++
 				}
 				err = cursor.Err()
-				assert.Nil(mt, err, "cursor error: %v", err)
+				require.NoError(mt, err, "cursor error: %v", err)
 				assert.Equal(mt, 3, numReceived, "expected 3 results, got %v", numReceived)
 			}
 		})
 		mt.Run("not found", func(mt *mtest.T) {
 			initCollection(mt, mt.Coll)
 			cursor, err := mt.Coll.Find(context.Background(), bson.D{{"x", 6}})
-			assert.Nil(mt, err, "Find error: %v", err)
+			require.NoError(mt, err, "Find error: %v", err)
 			assert.False(mt, cursor.Next(context.Background()), "expected no documents, found %v", cursor.Current)
 		})
 		mt.Run("invalid identifier error", func(mt *mtest.T) {
@@ -973,7 +1068,7 @@ func TestCollection(t *testing.T) {
 		mt.Run("negative limit", func(mt *mtest.T) {
 			initCollection(mt, mt.Coll)
 			c, err := mt.Coll.Find(context.Background(), bson.D{}, options.Find().SetLimit(-2))
-			assert.Nil(mt, err, "Find error: %v", err)
+			require.NoError(mt, err, "Find error: %v", err)
 			// single batch returned so cursor should have ID 0
 			assert.Equal(mt, int64(0), c.ID(), "expected cursor ID 0, got %v", c.ID())
 
@@ -986,7 +1081,7 @@ func TestCollection(t *testing.T) {
 		mt.Run("exhaust cursor", func(mt *mtest.T) {
 			initCollection(mt, mt.Coll)
 			c, err := mt.Coll.Find(context.Background(), bson.D{})
-			assert.Nil(mt, err, "Find error: %v", err)
+			require.NoError(mt, err, "Find error: %v", err)
 
 			var numDocs int
 			for c.Next(context.Background()) {
@@ -994,28 +1089,28 @@ func TestCollection(t *testing.T) {
 			}
 			assert.Equal(mt, 5, numDocs, "expected 5 documents, got %v", numDocs)
 			err = c.Close(context.Background())
-			assert.Nil(mt, err, "Close error: %v", err)
+			require.NoError(mt, err, "Close error: %v", err)
 		})
 		mt.Run("hint", func(mt *mtest.T) {
 			_, err := mt.Coll.Find(context.Background(), bson.D{}, options.Find().SetHint("_id_"))
-			assert.Nil(mt, err, "Find error with string hint: %v", err)
+			require.NoError(mt, err, "Find error with string hint: %v", err)
 
 			_, err = mt.Coll.Find(context.Background(), bson.D{}, options.Find().SetHint(bson.D{{"_id", 1}}))
-			assert.Nil(mt, err, "Find error with document hint: %v", err)
+			require.NoError(mt, err, "Find error with document hint: %v", err)
 
 			_, err = mt.Coll.Find(context.Background(), bson.D{}, options.Find().SetHint("foobar"))
 			_, ok := err.(mongo.CommandError)
 			assert.True(mt, ok, "expected error type %v, got %v", mongo.CommandError{}, err)
 
 			_, err = mt.Coll.Find(context.Background(), bson.D{}, options.Find().SetHint(bson.M{"_id": 1}))
-			assert.Nil(mt, err, "Find error with single key map hint: %v", err)
+			require.NoError(mt, err, "Find error with single key map hint: %v", err)
 
 			_, err = mt.Coll.Find(context.Background(), bson.D{}, options.Find().SetHint(bson.M{"_id": 1, "x": 1}))
 			assert.Equal(mt, mongo.ErrMapForOrderedArgument{"hint"}, err, "expected error %v, got %v", mongo.ErrMapForOrderedArgument{"hint"}, err)
 		})
 		mt.Run("sort", func(mt *mtest.T) {
 			_, err := mt.Coll.Find(context.Background(), bson.D{}, options.Find().SetSort(bson.M{"_id": 1}))
-			assert.Nil(mt, err, "Find error with single key map sort: %v", err)
+			require.NoError(mt, err, "Find error with single key map sort: %v", err)
 			_, err = mt.Coll.Find(context.Background(), bson.D{}, options.Find().SetSort(bson.M{"_id": 1, "x": 1}))
 			assert.Equal(mt, mongo.ErrMapForOrderedArgument{"sort"}, err, "expected error %v, got %v", mongo.ErrMapForOrderedArgument{"sort"}, err)
 		})
@@ -1055,16 +1150,16 @@ func TestCollection(t *testing.T) {
 					}
 
 					_, err := mt.Coll.InsertMany(context.Background(), insertDocs)
-					assert.Nil(mt, err, "InsertMany error for initial data: %v", err)
+					require.NoError(mt, err, "InsertMany error for initial data: %v", err)
 
 					findOptions := options.Find().SetLimit(tc.limit).SetBatchSize(tc.batchSize).
 						SetSkip(tc.skip)
 					cursor, err := mt.Coll.Find(context.Background(), bson.D{}, findOptions)
-					assert.Nil(mt, err, "Find error: %v", err)
+					require.NoError(mt, err, "Find error: %v", err)
 
 					var docs []any
 					err = cursor.All(context.Background(), &docs)
-					assert.Nil(mt, err, "All error: %v", err)
+					require.NoError(mt, err, "All error: %v", err)
 					if (201 - tc.skip) < tc.limit {
 						assert.Equal(mt, int(201-tc.skip), len(docs), "expected number of docs to be %v, got %v", int(201-tc.skip), len(docs))
 					} else {
@@ -1103,14 +1198,14 @@ func TestCollection(t *testing.T) {
 					}
 
 					_, err := mt.Coll.InsertMany(context.Background(), insertDocs)
-					assert.Nil(mt, err, "InsertMany error for initial data: %v", err)
+					require.NoError(mt, err, "InsertMany error for initial data: %v", err)
 					opts := options.Find().SetSkip(0).SetLimit(tc.limit)
 					cursor, err := mt.Coll.Find(context.Background(), bson.D{}, opts)
-					assert.Nil(mt, err, "Find error with limit %v: %v", tc.limit, err)
+					require.NoError(mt, err, "Find error with limit %v: %v", tc.limit, err)
 
 					var docs []any
 					err = cursor.All(context.Background(), &docs)
-					assert.Nil(mt, err, "All error with limit %v: %v", tc.limit, err)
+					require.NoError(mt, err, "All error with limit %v: %v", tc.limit, err)
 
 					assert.Equal(mt, int(tc.limit), len(docs), "expected number of docs to be %v, got %v", tc.limit, len(docs))
 				})
@@ -1137,17 +1232,17 @@ func TestCollection(t *testing.T) {
 			started := mt.GetStartedEvent()
 			assert.NotNil(mt, started, "expected CommandStartedEvent, got nil")
 			limitVal, err := started.Command.LookupErr("limit")
-			assert.Nil(mt, err, "limit not found in command")
+			require.NoError(mt, err, "limit not found in command")
 			limit := limitVal.Int64()
 			assert.Equal(mt, int64(1), limit, "expected limit 1, got %v", limit)
 		})
 		mt.Run("found", func(mt *mtest.T) {
 			initCollection(mt, mt.Coll)
 			res, err := mt.Coll.FindOne(context.Background(), bson.D{{"x", 1}}).Raw()
-			assert.Nil(mt, err, "FindOne error: %v", err)
+			require.NoError(mt, err, "FindOne error: %v", err)
 
 			x, err := res.LookupErr("x")
-			assert.Nil(mt, err, "x not found in document %v", res)
+			require.NoError(mt, err, "x not found in document %v", res)
 			assert.Equal(mt, bson.TypeInt32, x.Type, "expected x type %v, got %v", bson.TypeInt32, x.Type)
 			got := x.Int32()
 			assert.Equal(mt, int32(1), got, "expected x value 1, got %v", got)
@@ -1160,7 +1255,7 @@ func TestCollection(t *testing.T) {
 			indexName, err := indexView.CreateOne(context.Background(), mongo.IndexModel{
 				Keys: bson.D{{"x", 1}},
 			})
-			assert.Nil(mt, err, "CreateOne error: %v", err)
+			require.NoError(mt, err, "CreateOne error: %v", err)
 
 			mt.ClearEvents()
 			expectedComment := "here's a query for ya"
@@ -1183,10 +1278,10 @@ func TestCollection(t *testing.T) {
 				SetSkip(0).
 				SetSort(bson.D{{"x", int32(1)}})
 			res, err := mt.Coll.FindOne(context.Background(), bson.D{}, opts).Raw()
-			assert.Nil(mt, err, "FindOne error: %v", err)
+			require.NoError(mt, err, "FindOne error: %v", err)
 
 			x, err := res.LookupErr("x")
-			assert.Nil(mt, err, "x not found in document %v", res)
+			require.NoError(mt, err, "x not found in document %v", res)
 			assert.Equal(mt, bson.TypeInt32, x.Type, "expected x type %v, got %v", bson.TypeInt32, x.Type)
 			got := x.Int32()
 			assert.Equal(mt, int32(1), got, "expected x value 1, got %v", got)
@@ -1212,7 +1307,6 @@ func TestCollection(t *testing.T) {
 			if err := compareDocs(mt, bson.Raw(optionsDoc), started.Command); err != nil {
 				mt.Fatalf("options mismatch: %v", err)
 			}
-
 		})
 		mt.Run("not found", func(mt *mtest.T) {
 			initCollection(mt, mt.Coll)
@@ -1237,7 +1331,7 @@ func TestCollection(t *testing.T) {
 					_, err := indexView.CreateOne(context.Background(), mongo.IndexModel{
 						Keys: bson.D{{"x", 1}},
 					})
-					assert.Nil(mt, err, "CreateOne error: %v", err)
+					require.NoError(mt, err, "CreateOne error: %v", err)
 
 					res, err := mt.Coll.FindOne(context.Background(), bson.D{{"x", 1}}, tc.opts).Raw()
 
@@ -1247,9 +1341,9 @@ func TestCollection(t *testing.T) {
 						return
 					}
 
-					assert.Nil(mt, err, "FindOne error: %v", err)
+					require.NoError(mt, err, "FindOne error: %v", err)
 					x, err := res.LookupErr("x")
-					assert.Nil(mt, err, "x not found in document %v", res)
+					require.NoError(mt, err, "x not found in document %v", res)
 					got, ok := x.Int32OK()
 					assert.True(mt, ok, "expected x type int32, got %v", x.Type)
 					assert.Equal(mt, int32(1), got, "expected x value 1, got %v", got)
@@ -1261,10 +1355,10 @@ func TestCollection(t *testing.T) {
 		mt.Run("found", func(mt *mtest.T) {
 			initCollection(mt, mt.Coll)
 			res, err := mt.Coll.FindOneAndDelete(context.Background(), bson.D{{"x", 3}}).Raw()
-			assert.Nil(mt, err, "FindOneAndDelete error: %v", err)
+			require.NoError(mt, err, "FindOneAndDelete error: %v", err)
 
 			elem, err := res.LookupErr("x")
-			assert.Nil(mt, err, "x not found in result %v", res)
+			require.NoError(mt, err, "x not found in result %v", res)
 			assert.Equal(mt, bson.TypeInt32, elem.Type, "expected x type %v, got %v", bson.TypeInt32, elem.Type)
 			x := elem.Int32()
 			assert.Equal(mt, int32(3), x, "expected x value 3, got %v", x)
@@ -1272,7 +1366,7 @@ func TestCollection(t *testing.T) {
 		mt.Run("found ignore result", func(mt *mtest.T) {
 			initCollection(mt, mt.Coll)
 			err := mt.Coll.FindOneAndDelete(context.Background(), bson.D{{"x", 3}}).Err()
-			assert.Nil(mt, err, "FindOneAndDelete error: %v", err)
+			require.NoError(mt, err, "FindOneAndDelete error: %v", err)
 		})
 		mt.Run("not found", func(mt *mtest.T) {
 			initCollection(mt, mt.Coll)
@@ -1297,7 +1391,7 @@ func TestCollection(t *testing.T) {
 					_, err := indexView.CreateOne(context.Background(), mongo.IndexModel{
 						Keys: bson.D{{"x", 1}},
 					})
-					assert.Nil(mt, err, "CreateOne error: %v", err)
+					require.NoError(mt, err, "CreateOne error: %v", err)
 
 					res, err := mt.Coll.FindOneAndDelete(context.Background(), bson.D{{"x", 1}}, tc.opts).Raw()
 
@@ -1307,9 +1401,9 @@ func TestCollection(t *testing.T) {
 						return
 					}
 
-					assert.Nil(mt, err, "FindOneAndDelete error: %v", err)
+					require.NoError(mt, err, "FindOneAndDelete error: %v", err)
 					x, err := res.LookupErr("x")
-					assert.Nil(mt, err, "x not found in document %v", res)
+					require.NoError(mt, err, "x not found in document %v", res)
 					got, ok := x.Int32OK()
 					assert.True(mt, ok, "expected x type int32, got %v", x.Type)
 					assert.Equal(mt, int32(1), got, "expected x value 1, got %v", got)
@@ -1332,9 +1426,9 @@ func TestCollection(t *testing.T) {
 			replacement := bson.D{{"y", 3}}
 
 			res, err := mt.Coll.FindOneAndReplace(context.Background(), filter, replacement).Raw()
-			assert.Nil(mt, err, "FindOneAndReplace error: %v", err)
+			require.NoError(mt, err, "FindOneAndReplace error: %v", err)
 			elem, err := res.LookupErr("x")
-			assert.Nil(mt, err, "x not found in result %v", res)
+			require.NoError(mt, err, "x not found in result %v", res)
 			assert.Equal(mt, bson.TypeInt32, elem.Type, "expected x type %v, got %v", bson.TypeInt32, elem.Type)
 			x := elem.Int32()
 			assert.Equal(mt, int32(3), x, "expected x value 3, got %v", x)
@@ -1345,7 +1439,7 @@ func TestCollection(t *testing.T) {
 			replacement := bson.D{{"y", 3}}
 
 			err := mt.Coll.FindOneAndReplace(context.Background(), filter, replacement).Err()
-			assert.Nil(mt, err, "FindOneAndReplace error: %v", err)
+			require.NoError(mt, err, "FindOneAndReplace error: %v", err)
 		})
 		mt.Run("not found", func(mt *mtest.T) {
 			initCollection(mt, mt.Coll)
@@ -1373,7 +1467,7 @@ func TestCollection(t *testing.T) {
 					_, err := indexView.CreateOne(context.Background(), mongo.IndexModel{
 						Keys: bson.D{{"x", 1}},
 					})
-					assert.Nil(mt, err, "CreateOne error: %v", err)
+					require.NoError(mt, err, "CreateOne error: %v", err)
 
 					res, err := mt.Coll.FindOneAndReplace(context.Background(), bson.D{{"x", 1}}, bson.D{{"y", 3}}, tc.opts).Raw()
 
@@ -1383,9 +1477,9 @@ func TestCollection(t *testing.T) {
 						return
 					}
 
-					assert.Nil(mt, err, "FindOneAndReplace error: %v", err)
+					require.NoError(mt, err, "FindOneAndReplace error: %v", err)
 					x, err := res.LookupErr("x")
-					assert.Nil(mt, err, "x not found in document %v", res)
+					require.NoError(mt, err, "x not found in document %v", res)
 					got, ok := x.Int32OK()
 					assert.True(mt, ok, "expected x type int32, got %v", x.Type)
 					assert.Equal(mt, int32(1), got, "expected x value 1, got %v", got)
@@ -1410,9 +1504,9 @@ func TestCollection(t *testing.T) {
 			update := bson.D{{"$set", bson.D{{"x", 6}}}}
 
 			res, err := mt.Coll.FindOneAndUpdate(context.Background(), filter, update).Raw()
-			assert.Nil(mt, err, "FindOneAndUpdate error: %v", err)
+			require.NoError(mt, err, "FindOneAndUpdate error: %v", err)
 			elem, err := res.LookupErr("x")
-			assert.Nil(mt, err, "x not found in result %v", res)
+			require.NoError(mt, err, "x not found in result %v", res)
 			assert.Equal(mt, bson.TypeInt32, elem.Type, "expected x type %v, got %v", bson.TypeInt32, elem.Type)
 			x := elem.Int32()
 			assert.Equal(mt, int32(3), x, "expected x value 3, got %v", x)
@@ -1427,7 +1521,7 @@ func TestCollection(t *testing.T) {
 			update := bson.D{{"$set", bson.D{{"x", 6}}}}
 
 			err := mt.Coll.FindOneAndUpdate(context.Background(), filter, update).Err()
-			assert.Nil(mt, err, "FindOneAndUpdate error: %v", err)
+			require.NoError(mt, err, "FindOneAndUpdate error: %v", err)
 		})
 		mt.Run("not found", func(mt *mtest.T) {
 			initCollection(mt, mt.Coll)
@@ -1455,7 +1549,7 @@ func TestCollection(t *testing.T) {
 					_, err := indexView.CreateOne(context.Background(), mongo.IndexModel{
 						Keys: bson.D{{"x", 1}},
 					})
-					assert.Nil(mt, err, "CreateOne error: %v", err)
+					require.NoError(mt, err, "CreateOne error: %v", err)
 
 					res, err := mt.Coll.FindOneAndUpdate(context.Background(), bson.D{{"x", 1}}, bson.D{{"$set", bson.D{{"x", 6}}}}, tc.opts).Raw()
 
@@ -1465,9 +1559,9 @@ func TestCollection(t *testing.T) {
 						return
 					}
 
-					assert.Nil(mt, err, "FindOneAndUpdate error: %v", err)
+					require.NoError(mt, err, "FindOneAndUpdate error: %v", err)
 					x, err := res.LookupErr("x")
-					assert.Nil(mt, err, "x not found in document %v", res)
+					require.NoError(mt, err, "x not found in document %v", res)
 					got, ok := x.Int32OK()
 					assert.True(mt, ok, "expected x type int32, got %v", x.Type)
 					assert.Equal(mt, int32(1), got, "expected x value 1, got %v", got)
@@ -1541,7 +1635,6 @@ func TestCollection(t *testing.T) {
 
 			assert.ErrorIs(mt, res.Err(), mongo.ErrNoDocuments)
 			assert.False(mt, res.Acknowledged)
-
 		})
 
 		mt.Run("dropping a collection", func(mt *mtest.T) {
@@ -1711,7 +1804,7 @@ func TestCollection(t *testing.T) {
 			for _, tc := range testCases {
 				mt.Run(tc.name, func(mt *mtest.T) {
 					_, err := mt.Coll.InsertOne(context.Background(), filter)
-					assert.Nil(mt, err, "InsertOne error: %v", err)
+					require.NoError(mt, err, "InsertOne error: %v", err)
 					res, err := mt.Coll.BulkWrite(context.Background(), models, options.BulkWrite().SetOrdered(tc.ordered))
 					assert.Equal(mt, tc.modifiedCount, res.ModifiedCount,
 						"expected modified count %v, got %v", tc.modifiedCount, res.ModifiedCount)
@@ -1851,7 +1944,6 @@ func TestCollection(t *testing.T) {
 				case *mongo.ReplaceOneModel:
 					assert.Equal(mt, writeErr.Index, 8, "expected index 8, got %v", writeErr.Index)
 				}
-
 			}
 		})
 		mt.Run("unordered upsertID index", func(mt *mtest.T) {
@@ -1865,7 +1957,7 @@ func TestCollection(t *testing.T) {
 				mongo.NewDeleteOneModel().SetFilter(bson.D{{"_id", "id4"}}),
 			}
 			res, err := mt.Coll.BulkWrite(context.Background(), models, options.BulkWrite().SetOrdered(false))
-			assert.Nil(mt, err, "bulkwrite error: %v", err)
+			require.NoError(mt, err, "bulkwrite error: %v", err)
 
 			assert.Equal(mt, len(res.UpsertedIDs), 2, "expected 2 UpsertedIDs, got %v", len(res.UpsertedIDs))
 			assert.Equal(mt, res.UpsertedIDs[1].(string), id1, "expected UpsertedIDs[1] to be %v, got %v", id1, res.UpsertedIDs[1])
@@ -1903,7 +1995,7 @@ func TestCollection(t *testing.T) {
 
 			mt.ClearEvents()
 			res, err := mt.Coll.BulkWrite(context.Background(), insertModels)
-			assert.Nil(mt, err, "BulkWrite error: %v", err)
+			require.NoError(mt, err, "BulkWrite error: %v", err)
 			assert.Equal(mt, int64(numDocs), res.InsertedCount, "expected %v inserted documents, got %v", numDocs, res.InsertedCount)
 			mt.FilterStartedEvents(func(evt *event.CommandStartedEvent) bool {
 				return evt.CommandName == "insert"
@@ -1914,7 +2006,7 @@ func TestCollection(t *testing.T) {
 
 			mt.ClearEvents()
 			res, err = mt.Coll.BulkWrite(context.Background(), deleteModels)
-			assert.Nil(mt, err, "BulkWrite error: %v", err)
+			require.NoError(mt, err, "BulkWrite error: %v", err)
 			assert.Equal(mt, int64(numDocs), res.DeletedCount, "expected %v deleted documents, got %v", numDocs, res.DeletedCount)
 			mt.FilterStartedEvents(func(evt *event.CommandStartedEvent) bool {
 				return evt.CommandName == "delete"
@@ -1922,6 +2014,71 @@ func TestCollection(t *testing.T) {
 			// MaxWriteBatchSize changed between 3.4 and 3.6, so there isn't a given number of batches that this will be split into
 			deletes := len(mt.GetAllStartedEvents())
 			assert.True(mt, deletes > 1, "expected multiple batches, got %v", deletes)
+		})
+		mt.RunOpts("preserve last write concern error across batches", mtest.NewOptions().ClientType(mtest.Mock), func(mt *mtest.T) {
+			// BulkWrite must report the write concern error from the last batch that
+			// had one: a later nil must not replace an earlier error, and an earlier
+			// error must not shadow a later one.
+
+			// wce is a write concern error response, or nil for a success response.
+			wce := func(code int) *mtest.WriteConcernError {
+				return &mtest.WriteConcernError{
+					Code:    code,
+					Name:    "UnsatisfiableWriteConcern",
+					Message: "Not enough data-bearing nodes",
+				}
+			}
+
+			// Each case pins the batch-execution order insert -> update -> delete.
+			// wantCode is 0 when BulkWrite is expected to succeed with no WCE.
+			testCases := []struct {
+				name     string
+				insert   *mtest.WriteConcernError // insert batch (runs first)
+				update   *mtest.WriteConcernError // update batch (runs second)
+				delete   *mtest.WriteConcernError // delete batch (runs last)
+				wantCode int
+			}{
+				{"only the first batch errors", wce(100), nil, nil, 100},
+				{"only the second batch errors", nil, wce(200), nil, 200},
+				{"only the last batch errors", nil, nil, wce(300), 300},
+				{"skip the last nil", wce(100), wce(200), nil, 200},
+				{"skips a middle nil", wce(100), nil, wce(300), 300},
+			}
+
+			for _, tc := range testCases {
+				mt.Run(tc.name, func(mt *mtest.T) {
+					for _, e := range []*mtest.WriteConcernError{tc.insert, tc.update, tc.delete} {
+						if e != nil {
+							mt.AddMockResponses(mtest.CreateWriteConcernErrorResponse(*e))
+						} else {
+							mt.AddMockResponses(mtest.CreateSuccessResponse(bson.E{"n", 1}))
+						}
+					}
+
+					models := []mongo.WriteModel{
+						mongo.NewInsertOneModel().SetDocument(bson.D{{"a", int32(1)}}),
+						mongo.NewUpdateOneModel().
+							SetFilter(bson.D{{"a", int32(1)}}).
+							SetUpdate(bson.D{{"$set", bson.D{{"a", int32(2)}}}}),
+						mongo.NewDeleteOneModel().SetFilter(bson.D{{"a", int32(2)}}),
+					}
+
+					_, err := mt.Coll.BulkWrite(context.Background(), models, options.BulkWrite().SetOrdered(false))
+
+					if tc.wantCode == 0 {
+						assert.NoError(mt, err, "expected no error, got %v", err)
+						return
+					}
+
+					bwe, ok := err.(mongo.BulkWriteException)
+					assert.True(mt, ok, "expected error type %v, got %v", mongo.BulkWriteException{}, err)
+					assert.Equal(mt, 0, len(bwe.WriteErrors), "expected 0 write errors, got %v", bwe.WriteErrors)
+					require.NotNil(mt, bwe.WriteConcernError, "expected write concern error to be preserved, got nil")
+					assert.Equal(mt, tc.wantCode, bwe.WriteConcernError.Code,
+						"expected the last non-nil batch's write concern error code %v, got %v",
+						tc.wantCode, bwe.WriteConcernError.Code)
+				})
+			}
 		})
 		mt.RunOpts("update with batches", mtest.NewOptions().ClientType(mtest.Mock), func(mt *mtest.T) {
 			maxBatchCount := int(drivertest.MockDescription.MaxBatchCount)
@@ -1971,7 +2128,7 @@ func TestCollection(t *testing.T) {
 
 			mt.ClearEvents()
 			res, err := mt.Coll.BulkWrite(context.Background(), models)
-			assert.Nil(mt, err, "BulkWrite error: %v", err)
+			require.NoError(mt, err, "BulkWrite error: %v", err)
 
 			mt.FilterStartedEvents(func(evt *event.CommandStartedEvent) bool {
 				return evt.CommandName == "update"
@@ -2014,10 +2171,10 @@ func TestCollection(t *testing.T) {
 			for _, tc := range testCases {
 				mt.RunOpts(tc.name, mtest.NewOptions().MinServerVersion("4.4"), func(mt *mtest.T) {
 					_, err := mt.Coll.InsertOne(context.Background(), filter)
-					assert.Nil(mt, err, "InsertOne error: %v", err)
+					require.NoError(mt, err, "InsertOne error: %v", err)
 					_, err = mt.Coll.BulkWrite(context.Background(), tc.models)
 					if tc.errParam == "" {
-						assert.Nil(mt, err, "expected nil error, got %v", err)
+						require.NoError(mt, err, "expected nil error, got %v", err)
 						return
 					}
 					expErr := mongo.ErrMapForOrderedArgument{tc.errParam}
@@ -2026,6 +2183,1008 @@ func TestCollection(t *testing.T) {
 			}
 		})
 	})
+}
+
+func TestBypassEmptyTsReplacement(t *testing.T) {
+	mt := mtest.New(t, mtest.NewOptions().CreateClient(false).MinServerVersion("5.0"))
+
+	marshalValue := func(val interface{}) bson.RawValue {
+		t.Helper()
+
+		valType, data, err := bson.MarshalValue(val)
+		require.NoError(t, err, "MarshalValue error: %v", err)
+		return bson.RawValue{
+			Type:  valType,
+			Value: data,
+		}
+	}
+
+	mt.Run("insert one", func(mt *mtest.T) {
+		doc := bson.D{{"x", 42}}
+
+		newOpts := func(option bson.D) *options.InsertOneOptionsBuilder {
+			opts := options.InsertOne()
+			err := xoptions.SetInternalInsertOneOptions(opts, "addCommandFields", option)
+			require.NoError(mt, err, "unexpected error: %v", err)
+			return opts
+		}
+
+		testCases := []struct {
+			name     string
+			opts     *options.InsertOneOptionsBuilder
+			expected bson.RawValue
+		}{
+			{
+				name:     "empty",
+				opts:     nil,
+				expected: bson.RawValue{},
+			},
+			{
+				name:     "false",
+				opts:     newOpts(bson.D{{"bypassEmptyTsReplacement", false}}),
+				expected: marshalValue(false),
+			},
+			{
+				name:     "true",
+				opts:     newOpts(bson.D{{"bypassEmptyTsReplacement", true}}),
+				expected: marshalValue(true),
+			},
+		}
+		for _, tc := range testCases {
+			mt.Run(tc.name, func(mt *mtest.T) {
+				_, err := mt.Coll.InsertOne(context.Background(), doc, tc.opts)
+				require.NoError(mt, err, "InsertOne error: %v", err)
+				evt := mt.GetStartedEvent()
+				val := evt.Command.Lookup("bypassEmptyTsReplacement")
+				assert.Equal(mt, tc.expected, val, "expected bypassEmptyTsReplacement to be %s in %v", tc.expected.String())
+			})
+		}
+	})
+	mt.Run("insert many", func(mt *mtest.T) {
+		docs := []interface{}{
+			bson.D{{"x", 42}},
+			bson.D{{"y", "foo"}},
+		}
+
+		newOpts := func(option bson.D) *options.InsertManyOptionsBuilder {
+			opts := options.InsertMany()
+			err := xoptions.SetInternalInsertManyOptions(opts, "addCommandFields", option)
+			require.NoError(mt, err, "unexpected error: %v", err)
+			return opts
+		}
+
+		testCases := []struct {
+			name     string
+			opts     *options.InsertManyOptionsBuilder
+			expected bson.RawValue
+		}{
+			{
+				name:     "empty",
+				opts:     nil,
+				expected: bson.RawValue{},
+			},
+			{
+				name:     "false",
+				opts:     newOpts(bson.D{{"bypassEmptyTsReplacement", false}}),
+				expected: marshalValue(false),
+			},
+			{
+				name:     "true",
+				opts:     newOpts(bson.D{{"bypassEmptyTsReplacement", true}}),
+				expected: marshalValue(true),
+			},
+		}
+		for _, tc := range testCases {
+			mt.Run(tc.name, func(mt *mtest.T) {
+				_, err := mt.Coll.InsertMany(context.Background(), docs, tc.opts)
+				require.NoError(mt, err, "InsertMany error: %v", err)
+				evt := mt.GetStartedEvent()
+				val := evt.Command.Lookup("bypassEmptyTsReplacement")
+				assert.Equal(mt, tc.expected, val, "expected bypassEmptyTsReplacement to be %s", tc.expected.String())
+			})
+		}
+	})
+	mt.Run("update one", func(mt *mtest.T) {
+		filter := bson.D{{"x", 42}}
+		update := bson.D{{"$inc", bson.D{{"x", 1}}}}
+
+		newOpts := func(option bson.D) *options.UpdateOneOptionsBuilder {
+			opts := options.UpdateOne()
+			err := xoptions.SetInternalUpdateOneOptions(opts, "addCommandFields", option)
+			require.NoError(mt, err, "unexpected error: %v", err)
+			return opts
+		}
+
+		testCases := []struct {
+			name     string
+			opts     *options.UpdateOneOptionsBuilder
+			expected bson.RawValue
+		}{
+			{
+				name:     "empty",
+				opts:     nil,
+				expected: bson.RawValue{},
+			},
+			{
+				name:     "false",
+				opts:     newOpts(bson.D{{"bypassEmptyTsReplacement", false}}),
+				expected: marshalValue(false),
+			},
+			{
+				name:     "true",
+				opts:     newOpts(bson.D{{"bypassEmptyTsReplacement", true}}),
+				expected: marshalValue(true),
+			},
+		}
+		for _, tc := range testCases {
+			mt.Run(tc.name, func(mt *mtest.T) {
+				_, err := mt.Coll.UpdateOne(context.Background(), filter, update, tc.opts)
+				require.NoError(mt, err, "UpdateOne error: %v", err)
+				evt := mt.GetStartedEvent()
+				val := evt.Command.Lookup("bypassEmptyTsReplacement")
+				assert.Equal(mt, tc.expected, val, "expected bypassEmptyTsReplacement to be %s", tc.expected.String())
+			})
+		}
+	})
+	mt.Run("update many", func(mt *mtest.T) {
+		filter := bson.D{{"x", 42}}
+		update := bson.D{{"$inc", bson.D{{"x", 1}}}}
+
+		newOpts := func(option bson.D) *options.UpdateManyOptionsBuilder {
+			opts := options.UpdateMany()
+			err := xoptions.SetInternalUpdateManyOptions(opts, "addCommandFields", option)
+			require.NoError(mt, err, "unexpected error: %v", err)
+			return opts
+		}
+
+		testCases := []struct {
+			name     string
+			opts     *options.UpdateManyOptionsBuilder
+			expected bson.RawValue
+		}{
+			{
+				name:     "empty",
+				opts:     nil,
+				expected: bson.RawValue{},
+			},
+			{
+				name:     "false",
+				opts:     newOpts(bson.D{{"bypassEmptyTsReplacement", false}}),
+				expected: marshalValue(false),
+			},
+			{
+				name:     "true",
+				opts:     newOpts(bson.D{{"bypassEmptyTsReplacement", true}}),
+				expected: marshalValue(true),
+			},
+		}
+		for _, tc := range testCases {
+			mt.Run(tc.name, func(mt *mtest.T) {
+				_, err := mt.Coll.UpdateMany(context.Background(), filter, update, tc.opts)
+				require.NoError(mt, err, "UpdateMany error: %v", err)
+				evt := mt.GetStartedEvent()
+				val := evt.Command.Lookup("bypassEmptyTsReplacement")
+				assert.Equal(mt, tc.expected, val, "expected bypassEmptyTsReplacement to be %s", tc.expected.String())
+			})
+		}
+	})
+	mt.Run("replace one", func(mt *mtest.T) {
+		filter := bson.D{{"x", 42}}
+		replacement := bson.D{{"y", "foo"}}
+
+		newOpts := func(option bson.D) *options.ReplaceOptionsBuilder {
+			opts := options.Replace()
+			err := xoptions.SetInternalReplaceOptions(opts, "addCommandFields", option)
+			require.NoError(mt, err, "unexpected error: %v", err)
+			return opts
+		}
+
+		testCases := []struct {
+			name     string
+			opts     *options.ReplaceOptionsBuilder
+			expected bson.RawValue
+		}{
+			{
+				name:     "empty",
+				opts:     nil,
+				expected: bson.RawValue{},
+			},
+			{
+				name:     "false",
+				opts:     newOpts(bson.D{{"bypassEmptyTsReplacement", false}}),
+				expected: marshalValue(false),
+			},
+			{
+				name:     "true",
+				opts:     newOpts(bson.D{{"bypassEmptyTsReplacement", true}}),
+				expected: marshalValue(true),
+			},
+		}
+		for _, tc := range testCases {
+			mt.Run(tc.name, func(mt *mtest.T) {
+				_, err := mt.Coll.ReplaceOne(context.Background(), filter, replacement, tc.opts)
+				require.NoError(mt, err, "ReplaceOne error: %v", err)
+				evt := mt.GetStartedEvent()
+				val := evt.Command.Lookup("bypassEmptyTsReplacement")
+				assert.Equal(mt, tc.expected, val, "expected bypassEmptyTsReplacement to be %s", tc.expected.String())
+			})
+		}
+	})
+	mt.Run("find one and update", func(mt *mtest.T) {
+		filter := bson.D{{"x", 1}}
+		update := bson.D{{"$inc", bson.D{{"x", 1}}}}
+
+		newOpts := func(option bson.D) *options.FindOneAndUpdateOptionsBuilder {
+			opts := options.FindOneAndUpdate()
+			err := xoptions.SetInternalFindOneAndUpdateOptions(opts, "addCommandFields", option)
+			require.NoError(mt, err, "unexpected error: %v", err)
+			return opts
+		}
+
+		testCases := []struct {
+			name     string
+			opts     *options.FindOneAndUpdateOptionsBuilder
+			expected bson.RawValue
+		}{
+			{
+				name:     "empty",
+				opts:     nil,
+				expected: bson.RawValue{},
+			},
+			{
+				name:     "false",
+				opts:     newOpts(bson.D{{"bypassEmptyTsReplacement", false}}),
+				expected: marshalValue(false),
+			},
+			{
+				name:     "true",
+				opts:     newOpts(bson.D{{"bypassEmptyTsReplacement", true}}),
+				expected: marshalValue(true),
+			},
+		}
+		for _, tc := range testCases {
+			mt.Run(tc.name, func(mt *mtest.T) {
+				initCollection(mt, mt.Coll)
+				mt.ClearEvents()
+
+				_, err := mt.Coll.FindOneAndUpdate(context.Background(), filter, update, tc.opts).Raw()
+				require.NoError(mt, err, "FindOneAndUpdate error: %v", err)
+				evt := mt.GetStartedEvent()
+				val := evt.Command.Lookup("bypassEmptyTsReplacement")
+				assert.Equal(mt, tc.expected, val, "expected bypassEmptyTsReplacement to be %s", tc.expected.String())
+			})
+		}
+	})
+	mt.Run("find one and replace", func(mt *mtest.T) {
+		filter := bson.D{{"x", 1}}
+		replacement := bson.D{{"y", "foo"}}
+
+		newOpts := func(option bson.D) *options.FindOneAndReplaceOptionsBuilder {
+			opts := options.FindOneAndReplace()
+			err := xoptions.SetInternalFindOneAndReplaceOptions(opts, "addCommandFields", option)
+			require.NoError(mt, err, "unexpected error: %v", err)
+			return opts
+		}
+
+		testCases := []struct {
+			name     string
+			opts     *options.FindOneAndReplaceOptionsBuilder
+			expected bson.RawValue
+		}{
+			{
+				name:     "empty",
+				opts:     nil,
+				expected: bson.RawValue{},
+			},
+			{
+				name:     "false",
+				opts:     newOpts(bson.D{{"bypassEmptyTsReplacement", false}}),
+				expected: marshalValue(false),
+			},
+			{
+				name:     "true",
+				opts:     newOpts(bson.D{{"bypassEmptyTsReplacement", true}}),
+				expected: marshalValue(true),
+			},
+		}
+		for _, tc := range testCases {
+			mt.Run(tc.name, func(mt *mtest.T) {
+				initCollection(mt, mt.Coll)
+				mt.ClearEvents()
+
+				_, err := mt.Coll.FindOneAndReplace(context.Background(), filter, replacement, tc.opts).Raw()
+				require.NoError(mt, err, "FindOneAndReplace error: %v", err)
+				evt := mt.GetStartedEvent()
+				val := evt.Command.Lookup("bypassEmptyTsReplacement")
+				assert.Equal(mt, tc.expected, val, "expected bypassEmptyTsReplacement to be %s", tc.expected.String())
+			})
+		}
+	})
+	mt.Run("bulk write", func(mt *mtest.T) {
+		newOpts := func(option bson.D) *options.BulkWriteOptionsBuilder {
+			opts := options.BulkWrite()
+			err := xoptions.SetInternalBulkWriteOptions(opts, "addCommandFields", option)
+			require.NoError(mt, err, "unexpected error: %v", err)
+			return opts
+		}
+
+		models := []struct {
+			name  string
+			model mongo.WriteModel
+		}{
+			{
+				name:  "insert one",
+				model: mongo.NewInsertOneModel().SetDocument(bson.D{{"_id", "id1"}}),
+			},
+			{
+				name:  "update one",
+				model: mongo.NewUpdateOneModel().SetFilter(bson.D{{"_id", "id3"}}).SetUpdate(bson.D{{"$set", bson.D{{"_id", 3.14159}}}}),
+			},
+			{
+				name:  "update many",
+				model: mongo.NewUpdateManyModel().SetFilter(bson.D{{"_id", "id3"}}).SetUpdate(bson.D{{"$set", bson.D{{"_id", 3.14159}}}}),
+			},
+			{
+				name:  "replace one",
+				model: mongo.NewReplaceOneModel().SetFilter(bson.D{{"_id", "id3"}}).SetReplacement(bson.D{{"_id", 3.14159}}),
+			},
+		}
+
+		testCases := []struct {
+			name     string
+			opts     *options.BulkWriteOptionsBuilder
+			expected bson.RawValue
+		}{
+			{
+				name:     "empty",
+				opts:     options.BulkWrite(),
+				expected: bson.RawValue{},
+			},
+			{
+				name:     "false",
+				opts:     newOpts(bson.D{{"bypassEmptyTsReplacement", false}}),
+				expected: marshalValue(false),
+			},
+			{
+				name:     "true",
+				opts:     newOpts(bson.D{{"bypassEmptyTsReplacement", true}}),
+				expected: marshalValue(true),
+			},
+		}
+		for _, m := range models {
+			for _, tc := range testCases {
+				mt.Run(fmt.Sprintf("%s %s", m.name, tc.name), func(mt *mtest.T) {
+					_, err := mt.Coll.BulkWrite(context.Background(), []mongo.WriteModel{m.model}, tc.opts)
+					require.NoError(mt, err, "BulkWrite error: %v", err)
+					evt := mt.GetStartedEvent()
+					val := evt.Command.Lookup("bypassEmptyTsReplacement")
+					assert.Equal(mt, tc.expected, val, "expected bypassEmptyTsReplacement to be %s", tc.expected.String())
+				})
+			}
+		}
+	})
+}
+
+func TestAddCommandFields_DeleteOne(t *testing.T) {
+	mt := mtest.New(t)
+	mt.Setup()
+
+	const wantComment = "addCommandFieldsTest"
+
+	opts := options.DeleteOne()
+	err := xoptions.SetInternalDeleteOneOptions(opts, "addCommandFields", bson.D{{"comment", wantComment}})
+	require.NoError(mt, err, "unexpected error: %v", err)
+
+	var val bson.RawValue
+	// no options: comment must be absent
+	_, err = mt.Coll.DeleteOne(context.Background(), bson.D{{"x", 1}})
+	require.NoError(mt, err, "DeleteOne error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	assertbson.EqualValue(mt, bson.RawValue{}, val)
+
+	// with addCommandFields: comment must be present
+	_, err = mt.Coll.DeleteOne(context.Background(), bson.D{{"x", 1}}, opts)
+	require.NoError(mt, err, "DeleteOne error: %v", err)
+
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	got, ok := val.StringValueOK()
+	require.True(mt, ok, "expected comment to be a string, got %v", val.Type)
+
+	require.Equal(mt, wantComment, got, "expected comment to be %q, got %v", wantComment, got)
+}
+
+func TestAddCommandFields_DeleteMany(t *testing.T) {
+	mt := mtest.New(t)
+	mt.Setup()
+
+	const wantComment = "addCommandFieldsTest"
+
+	opts := options.DeleteMany()
+	err := xoptions.SetInternalDeleteManyOptions(opts, "addCommandFields", bson.D{{"comment", wantComment}})
+	require.NoError(mt, err, "unexpected error: %v", err)
+
+	var val bson.RawValue
+	// no options: comment must be absent
+	_, err = mt.Coll.DeleteMany(context.Background(), bson.D{{"x", 1}})
+	require.NoError(mt, err, "DeleteMany error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	assertbson.EqualValue(mt, bson.RawValue{}, val)
+
+	// with addCommandFields: comment must be present
+	_, err = mt.Coll.DeleteMany(context.Background(), bson.D{{"x", 1}}, opts)
+	require.NoError(mt, err, "DeleteMany error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	got, ok := val.StringValueOK()
+	require.True(mt, ok, "expected comment to be a string, got %v", val.Type)
+
+	require.Equal(mt, wantComment, got, "expected comment to be %q, got %v", wantComment, got)
+}
+
+func TestAddCommandFields_Find(t *testing.T) {
+	mt := mtest.New(t)
+	mt.Setup()
+
+	const wantComment = "addCommandFieldsTest"
+
+	opts := options.Find()
+	err := xoptions.SetInternalFindOptions(opts, "addCommandFields", bson.D{{"comment", wantComment}})
+	require.NoError(mt, err, "unexpected error: %v", err)
+
+	var val bson.RawValue
+	// no options: comment must be absent
+	cursor, err := mt.Coll.Find(context.Background(), bson.D{})
+	require.NoError(mt, err, "Find error: %v", err)
+	_ = cursor.Close(context.Background())
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	assertbson.EqualValue(mt, bson.RawValue{}, val)
+
+	// with addCommandFields: comment must be present
+	cursor, err = mt.Coll.Find(context.Background(), bson.D{}, opts)
+	require.NoError(mt, err, "Find error: %v", err)
+	_ = cursor.Close(context.Background())
+
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	got, ok := val.StringValueOK()
+	require.True(mt, ok, "expected comment to be a string, got %v", val.Type)
+
+	require.Equal(mt, wantComment, got, "expected comment to be %q, got %v", wantComment, got)
+}
+
+func TestAddCommandFields_FindOne(t *testing.T) {
+	mt := mtest.New(t)
+	mt.Setup()
+
+	const wantComment = "addCommandFieldsTest"
+
+	opts := options.FindOne()
+	err := xoptions.SetInternalFindOneOptions(opts, "addCommandFields", bson.D{{"comment", wantComment}})
+	require.NoError(mt, err, "unexpected error: %v", err)
+
+	initCollection(mt, mt.Coll)
+	mt.ClearEvents()
+
+	var val bson.RawValue
+	// no options: comment must be absent
+	err = mt.Coll.FindOne(context.Background(), bson.D{}).Err()
+	require.NoError(mt, err, "FindOne error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	assertbson.EqualValue(mt, bson.RawValue{}, val)
+
+	// with addCommandFields: comment must be present
+	err = mt.Coll.FindOne(context.Background(), bson.D{}, opts).Err()
+	require.NoError(mt, err, "FindOne error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	got, ok := val.StringValueOK()
+	require.True(mt, ok, "expected comment to be a string, got %v", val.Type)
+
+	require.Equal(mt, wantComment, got, "expected comment to be %q, got %v", wantComment, got)
+}
+
+func TestAddCommandFields_Distinct(t *testing.T) {
+	mt := mtest.New(t)
+	mt.Setup()
+
+	const wantComment = "addCommandFieldsTest"
+
+	opts := options.Distinct()
+	err := xoptions.SetInternalDistinctOptions(opts, "addCommandFields", bson.D{{"comment", wantComment}})
+	require.NoError(mt, err, "unexpected error: %v", err)
+
+	var val bson.RawValue
+	// no options: comment must be absent
+	err = mt.Coll.Distinct(context.Background(), "x", bson.D{}).Err()
+	require.NoError(mt, err, "Distinct error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	assertbson.EqualValue(mt, bson.RawValue{}, val)
+
+	// with addCommandFields: comment must be present
+	err = mt.Coll.Distinct(context.Background(), "x", bson.D{}, opts).Err()
+	require.NoError(mt, err, "Distinct error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	got, ok := val.StringValueOK()
+	require.True(mt, ok, "expected comment to be a string, got %v", val.Type)
+
+	require.Equal(mt, wantComment, got, "expected comment to be %q, got %v", wantComment, got)
+}
+
+func TestAddCommandFields_CountDocuments(t *testing.T) {
+	mt := mtest.New(t)
+	mt.Setup()
+
+	const wantComment = "addCommandFieldsTest"
+
+	opts := options.Count()
+	err := xoptions.SetInternalCountOptions(opts, "addCommandFields", bson.D{{"comment", wantComment}})
+	require.NoError(mt, err, "unexpected error: %v", err)
+
+	var val bson.RawValue
+	// no options: comment must be absent
+	_, err = mt.Coll.CountDocuments(context.Background(), bson.D{})
+	require.NoError(mt, err, "CountDocuments error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	assertbson.EqualValue(mt, bson.RawValue{}, val)
+
+	// with addCommandFields: comment must be present
+	_, err = mt.Coll.CountDocuments(context.Background(), bson.D{}, opts)
+	require.NoError(mt, err, "CountDocuments error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	got, ok := val.StringValueOK()
+	require.True(mt, ok, "expected comment to be a string, got %v", val.Type)
+
+	require.Equal(mt, wantComment, got, "expected comment to be %q, got %v", wantComment, got)
+}
+
+func TestAddCommandFields_EstimatedDocumentCount(t *testing.T) {
+	mt := mtest.New(t)
+	mt.Setup()
+
+	const wantComment = "addCommandFieldsTest"
+
+	opts := options.EstimatedDocumentCount()
+	err := xoptions.SetInternalEstimatedDocumentCountOptions(opts, "addCommandFields", bson.D{{"comment", wantComment}})
+	require.NoError(mt, err, "unexpected error: %v", err)
+
+	var val bson.RawValue
+	// no options: comment must be absent
+	_, err = mt.Coll.EstimatedDocumentCount(context.Background())
+	require.NoError(mt, err, "EstimatedDocumentCount error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	assertbson.EqualValue(mt, bson.RawValue{}, val)
+
+	// with addCommandFields: comment must be present
+	_, err = mt.Coll.EstimatedDocumentCount(context.Background(), opts)
+	require.NoError(mt, err, "EstimatedDocumentCount error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	got, ok := val.StringValueOK()
+	require.True(mt, ok, "expected comment to be a string, got %v", val.Type)
+
+	require.Equal(mt, wantComment, got, "expected comment to be %q, got %v", wantComment, got)
+}
+
+func TestAddCommandFields_Drop(t *testing.T) {
+	mt := mtest.New(t)
+	mt.Setup()
+
+	const wantComment = "addCommandFieldsTest"
+
+	opts := options.DropCollection()
+	err := xoptions.SetInternalDropCollectionOptions(opts, "addCommandFields", bson.D{{"comment", wantComment}})
+	require.NoError(mt, err, "unexpected error: %v", err)
+
+	var val bson.RawValue
+	// no options: comment must be absent
+	err = mt.Coll.Drop(context.Background())
+	require.NoError(mt, err, "Drop error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	assertbson.EqualValue(mt, bson.RawValue{}, val)
+
+	// with addCommandFields: comment must be present
+	err = mt.Coll.Drop(context.Background(), opts)
+	require.NoError(mt, err, "Drop error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	got, ok := val.StringValueOK()
+	require.True(mt, ok, "expected comment to be a string, got %v", val.Type)
+
+	require.Equal(mt, wantComment, got, "expected comment to be %q, got %v", wantComment, got)
+}
+
+func TestAddCommandFields_ListIndexes(t *testing.T) {
+	mt := mtest.New(t)
+	mt.Setup()
+
+	const wantComment = "addCommandFieldsTest"
+
+	opts := options.ListIndexes()
+	err := xoptions.SetInternalListIndexesOptions(opts, "addCommandFields", bson.D{{"comment", wantComment}})
+	require.NoError(mt, err, "unexpected error: %v", err)
+
+	var val bson.RawValue
+	// no options: comment must be absent
+	cursor, err := mt.Coll.Indexes().List(context.Background())
+	require.NoError(mt, err, "List error: %v", err)
+	_ = cursor.Close(context.Background())
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	assertbson.EqualValue(mt, bson.RawValue{}, val)
+
+	// with addCommandFields: comment must be present
+	cursor, err = mt.Coll.Indexes().List(context.Background(), opts)
+	require.NoError(mt, err, "List error: %v", err)
+	_ = cursor.Close(context.Background())
+
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	got, ok := val.StringValueOK()
+	require.True(mt, ok, "expected comment to be a string, got %v", val.Type)
+
+	require.Equal(mt, wantComment, got, "expected comment to be %q, got %v", wantComment, got)
+}
+
+func TestAddCommandFields_CreateIndexes(t *testing.T) {
+	mt := mtest.New(t)
+	mt.Setup()
+
+	const wantComment = "addCommandFieldsTest"
+
+	opts := options.CreateIndexes()
+	err := xoptions.SetInternalCreateIndexesOptions(opts, "addCommandFields", bson.D{{"comment", wantComment}})
+	require.NoError(mt, err, "unexpected error: %v", err)
+
+	model := mongo.IndexModel{Keys: bson.D{{"x", 1}}}
+
+	var val bson.RawValue
+	// no options: comment must be absent
+	_, err = mt.Coll.Indexes().CreateOne(context.Background(), model)
+	require.NoError(mt, err, "CreateOne error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	assertbson.EqualValue(mt, bson.RawValue{}, val)
+
+	// with addCommandFields: comment must be present
+	_, err = mt.Coll.Indexes().CreateOne(context.Background(), model, opts)
+	require.NoError(mt, err, "CreateOne error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	got, ok := val.StringValueOK()
+	require.True(mt, ok, "expected comment to be a string, got %v", val.Type)
+
+	require.Equal(mt, wantComment, got, "expected comment to be %q, got %v", wantComment, got)
+}
+
+func TestAddCommandFields_DropIndexes(t *testing.T) {
+	mt := mtest.New(t)
+	mt.Setup()
+
+	const wantComment = "addCommandFieldsTest"
+
+	opts := options.DropIndexes()
+	err := xoptions.SetInternalDropIndexesOptions(opts, "addCommandFields", bson.D{{"comment", wantComment}})
+	require.NoError(mt, err, "unexpected error: %v", err)
+
+	model := mongo.IndexModel{Keys: bson.D{{"x", 1}}}
+
+	var val bson.RawValue
+	// no options: comment must be absent
+	name, err := mt.Coll.Indexes().CreateOne(context.Background(), model)
+	require.NoError(mt, err, "CreateOne error: %v", err)
+	mt.ClearEvents()
+
+	err = mt.Coll.Indexes().DropOne(context.Background(), name)
+	require.NoError(mt, err, "DropOne error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	assertbson.EqualValue(mt, bson.RawValue{}, val)
+
+	// with addCommandFields: comment must be present
+	name, err = mt.Coll.Indexes().CreateOne(context.Background(), model)
+	require.NoError(mt, err, "CreateOne error: %v", err)
+	mt.ClearEvents()
+
+	err = mt.Coll.Indexes().DropOne(context.Background(), name, opts)
+	require.NoError(mt, err, "DropOne error: %v", err)
+
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	got, ok := val.StringValueOK()
+	require.True(mt, ok, "expected comment to be a string, got %v", val.Type)
+
+	require.Equal(mt, wantComment, got, "expected comment to be %q, got %v", wantComment, got)
+}
+
+func TestAddCommandFields_FindOneAndDelete(t *testing.T) {
+	mt := mtest.New(t)
+	mt.Setup()
+
+	const wantComment = "addCommandFieldsTest"
+
+	opts := options.FindOneAndDelete()
+	err := xoptions.SetInternalFindOneAndDeleteOptions(opts, "addCommandFields", bson.D{{"comment", wantComment}})
+	require.NoError(mt, err, "unexpected error: %v", err)
+
+	initCollection(mt, mt.Coll)
+	mt.ClearEvents()
+
+	var val bson.RawValue
+	// no options: comment must be absent
+	err = mt.Coll.FindOneAndDelete(context.Background(), bson.D{}).Err()
+	require.NoError(mt, err, "FindOneAndDelete error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	assertbson.EqualValue(mt, bson.RawValue{}, val)
+
+	// with addCommandFields: comment must be present
+	err = mt.Coll.FindOneAndDelete(context.Background(), bson.D{}, opts).Err()
+	require.NoError(mt, err, "FindOneAndDelete error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	got, ok := val.StringValueOK()
+	require.True(mt, ok, "expected comment to be a string, got %v", val.Type)
+
+	require.Equal(mt, wantComment, got, "expected comment to be %q, got %v", wantComment, got)
+}
+
+func TestAddCommandFields_FindOneAndUpdate(t *testing.T) {
+	mt := mtest.New(t)
+	mt.Setup()
+
+	const wantComment = "addCommandFieldsTest"
+
+	opts := options.FindOneAndUpdate()
+	err := xoptions.SetInternalFindOneAndUpdateOptions(opts, "addCommandFields", bson.D{{"comment", wantComment}})
+	require.NoError(mt, err, "unexpected error: %v", err)
+
+	initCollection(mt, mt.Coll)
+	mt.ClearEvents()
+
+	update := bson.D{{"$set", bson.D{{"x", int32(6)}}}}
+
+	var val bson.RawValue
+	// no options: comment must be absent
+	err = mt.Coll.FindOneAndUpdate(context.Background(), bson.D{}, update).Err()
+	require.NoError(mt, err, "FindOneAndUpdate error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	assertbson.EqualValue(mt, bson.RawValue{}, val)
+
+	// with addCommandFields: comment must be present
+	err = mt.Coll.FindOneAndUpdate(context.Background(), bson.D{}, update, opts).Err()
+	require.NoError(mt, err, "FindOneAndUpdate error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	got, ok := val.StringValueOK()
+	require.True(mt, ok, "expected comment to be a string, got %v", val.Type)
+
+	require.Equal(mt, wantComment, got, "expected comment to be %q, got %v", wantComment, got)
+}
+
+func TestAddCommandFields_FindOneAndReplace(t *testing.T) {
+	mt := mtest.New(t)
+	mt.Setup()
+
+	const wantComment = "addCommandFieldsTest"
+
+	opts := options.FindOneAndReplace()
+	err := xoptions.SetInternalFindOneAndReplaceOptions(opts, "addCommandFields", bson.D{{"comment", wantComment}})
+	require.NoError(mt, err, "unexpected error: %v", err)
+
+	initCollection(mt, mt.Coll)
+	mt.ClearEvents()
+
+	replacement := bson.D{{"x", int32(6)}}
+
+	var val bson.RawValue
+	// no options: comment must be absent
+	err = mt.Coll.FindOneAndReplace(context.Background(), bson.D{}, replacement).Err()
+	require.NoError(mt, err, "FindOneAndReplace error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	assertbson.EqualValue(mt, bson.RawValue{}, val)
+
+	// with addCommandFields: comment must be present
+	err = mt.Coll.FindOneAndReplace(context.Background(), bson.D{}, replacement, opts).Err()
+	require.NoError(mt, err, "FindOneAndReplace error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	got, ok := val.StringValueOK()
+	require.True(mt, ok, "expected comment to be a string, got %v", val.Type)
+
+	require.Equal(mt, wantComment, got, "expected comment to be %q, got %v", wantComment, got)
+}
+
+func TestAddCommandFields_InsertOne(t *testing.T) {
+	mt := mtest.New(t)
+	mt.Setup()
+
+	const wantComment = "addCommandFieldsTest"
+
+	opts := options.InsertOne()
+	err := xoptions.SetInternalInsertOneOptions(opts, "addCommandFields", bson.D{{"comment", wantComment}})
+	require.NoError(mt, err, "unexpected error: %v", err)
+
+	var val bson.RawValue
+	// no options: comment must be absent
+	_, err = mt.Coll.InsertOne(context.Background(), bson.D{{"x", int32(1)}})
+	require.NoError(mt, err, "InsertOne error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	assertbson.EqualValue(mt, bson.RawValue{}, val)
+
+	// with addCommandFields: comment must be present
+	_, err = mt.Coll.InsertOne(context.Background(), bson.D{{"x", int32(1)}}, opts)
+	require.NoError(mt, err, "InsertOne error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	got, ok := val.StringValueOK()
+	require.True(mt, ok, "expected comment to be a string, got %v", val.Type)
+
+	require.Equal(mt, wantComment, got, "expected comment to be %q, got %v", wantComment, got)
+}
+
+func TestAddCommandFields_InsertMany(t *testing.T) {
+	mt := mtest.New(t)
+	mt.Setup()
+
+	const wantComment = "addCommandFieldsTest"
+
+	opts := options.InsertMany()
+	err := xoptions.SetInternalInsertManyOptions(opts, "addCommandFields", bson.D{{"comment", wantComment}})
+	require.NoError(mt, err, "unexpected error: %v", err)
+
+	docs := []any{bson.D{{"x", int32(1)}}, bson.D{{"x", int32(2)}}}
+
+	var val bson.RawValue
+	// no options: comment must be absent
+	_, err = mt.Coll.InsertMany(context.Background(), docs)
+	require.NoError(mt, err, "InsertMany error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	assertbson.EqualValue(mt, bson.RawValue{}, val)
+
+	// with addCommandFields: comment must be present
+	_, err = mt.Coll.InsertMany(context.Background(), docs, opts)
+	require.NoError(mt, err, "InsertMany error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	got, ok := val.StringValueOK()
+	require.True(mt, ok, "expected comment to be a string, got %v", val.Type)
+
+	require.Equal(mt, wantComment, got, "expected comment to be %q, got %v", wantComment, got)
+}
+
+func TestAddCommandFields_UpdateOne(t *testing.T) {
+	mt := mtest.New(t)
+	mt.Setup()
+
+	const wantComment = "addCommandFieldsTest"
+
+	opts := options.UpdateOne()
+	err := xoptions.SetInternalUpdateOneOptions(opts, "addCommandFields", bson.D{{"comment", wantComment}})
+	require.NoError(mt, err, "unexpected error: %v", err)
+
+	update := bson.D{{"$set", bson.D{{"x", int32(6)}}}}
+
+	var val bson.RawValue
+	// no options: comment must be absent
+	_, err = mt.Coll.UpdateOne(context.Background(), bson.D{}, update)
+	require.NoError(mt, err, "UpdateOne error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	assertbson.EqualValue(mt, bson.RawValue{}, val)
+
+	// with addCommandFields: comment must be present
+	_, err = mt.Coll.UpdateOne(context.Background(), bson.D{}, update, opts)
+	require.NoError(mt, err, "UpdateOne error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	got, ok := val.StringValueOK()
+	require.True(mt, ok, "expected comment to be a string, got %v", val.Type)
+
+	require.Equal(mt, wantComment, got, "expected comment to be %q, got %v", wantComment, got)
+}
+
+func TestAddCommandFields_UpdateMany(t *testing.T) {
+	mt := mtest.New(t)
+	mt.Setup()
+
+	const wantComment = "addCommandFieldsTest"
+
+	opts := options.UpdateMany()
+	err := xoptions.SetInternalUpdateManyOptions(opts, "addCommandFields", bson.D{{"comment", wantComment}})
+	require.NoError(mt, err, "unexpected error: %v", err)
+
+	update := bson.D{{"$set", bson.D{{"x", int32(6)}}}}
+
+	var val bson.RawValue
+	// no options: comment must be absent
+	_, err = mt.Coll.UpdateMany(context.Background(), bson.D{}, update)
+	require.NoError(mt, err, "UpdateMany error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	assertbson.EqualValue(mt, bson.RawValue{}, val)
+
+	// with addCommandFields: comment must be present
+	_, err = mt.Coll.UpdateMany(context.Background(), bson.D{}, update, opts)
+	require.NoError(mt, err, "UpdateMany error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	got, ok := val.StringValueOK()
+	require.True(mt, ok, "expected comment to be a string, got %v", val.Type)
+
+	require.Equal(mt, wantComment, got, "expected comment to be %q, got %v", wantComment, got)
+}
+
+func TestAddCommandFields_ReplaceOne(t *testing.T) {
+	mt := mtest.New(t)
+	mt.Setup()
+
+	const wantComment = "addCommandFieldsTest"
+
+	opts := options.Replace()
+	err := xoptions.SetInternalReplaceOptions(opts, "addCommandFields", bson.D{{"comment", wantComment}})
+	require.NoError(mt, err, "unexpected error: %v", err)
+
+	replacement := bson.D{{"x", int32(6)}}
+
+	var val bson.RawValue
+	// no options: comment must be absent
+	_, err = mt.Coll.ReplaceOne(context.Background(), bson.D{}, replacement)
+	require.NoError(mt, err, "ReplaceOne error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	assertbson.EqualValue(mt, bson.RawValue{}, val)
+
+	// with addCommandFields: comment must be present
+	_, err = mt.Coll.ReplaceOne(context.Background(), bson.D{}, replacement, opts)
+	require.NoError(mt, err, "ReplaceOne error: %v", err)
+	val = mt.GetStartedEvent().Command.Lookup("comment")
+	got, ok := val.StringValueOK()
+	require.True(mt, ok, "expected comment to be a string, got %v", val.Type)
+
+	require.Equal(mt, wantComment, got, "expected comment to be %q, got %v", wantComment, got)
+}
+
+func TestAddCommandFields_BulkWrite(t *testing.T) {
+	mt := mtest.New(t)
+	mt.Setup()
+
+	const wantComment = "addCommandFieldsTest"
+
+	opts := options.BulkWrite()
+	err := xoptions.SetInternalBulkWriteOptions(opts, "addCommandFields", bson.D{{"comment", wantComment}})
+	require.NoError(mt, err, "unexpected error: %v", err)
+
+	// BulkWrite dispatches to a separate operation per model type, so every
+	// model kind has to be covered: a missing assignment in one of runInsert,
+	// runDelete or runUpdate silently drops the added fields for that kind.
+	models := []struct {
+		name  string
+		model mongo.WriteModel
+	}{
+		{
+			name:  "insert one",
+			model: mongo.NewInsertOneModel().SetDocument(bson.D{{"x", int32(6)}}),
+		},
+		{
+			name:  "delete one",
+			model: mongo.NewDeleteOneModel().SetFilter(bson.D{{"x", int32(1)}}),
+		},
+		{
+			name:  "delete many",
+			model: mongo.NewDeleteManyModel().SetFilter(bson.D{{"x", int32(1)}}),
+		},
+		{
+			name: "update one",
+			model: mongo.NewUpdateOneModel().SetFilter(bson.D{{"x", int32(1)}}).
+				SetUpdate(bson.D{{"$set", bson.D{{"x", int32(6)}}}}),
+		},
+		{
+			name: "update many",
+			model: mongo.NewUpdateManyModel().SetFilter(bson.D{{"x", int32(1)}}).
+				SetUpdate(bson.D{{"$set", bson.D{{"x", int32(6)}}}}),
+		},
+		{
+			name: "replace one",
+			model: mongo.NewReplaceOneModel().SetFilter(bson.D{{"x", int32(1)}}).
+				SetReplacement(bson.D{{"x", int32(6)}}),
+		},
+	}
+
+	for _, m := range models {
+		// no options: comment must be absent
+		_, err = mt.Coll.BulkWrite(context.Background(), []mongo.WriteModel{m.model})
+		require.NoError(mt, err, "%s: BulkWrite error: %v", m.name, err)
+		val := mt.GetStartedEvent().Command.Lookup("comment")
+		assertbson.EqualValue(mt, bson.RawValue{}, val)
+
+		// with addCommandFields: comment must be present
+		_, err = mt.Coll.BulkWrite(context.Background(), []mongo.WriteModel{m.model}, opts)
+		require.NoError(mt, err, "%s: BulkWrite error: %v", m.name, err)
+
+		val = mt.GetStartedEvent().Command.Lookup("comment")
+		got, ok := val.StringValueOK()
+		require.True(mt, ok, "%s: expected comment to be a string, got %v", m.name, val.Type)
+
+		require.Equal(mt, wantComment, got, "%s: expected comment to be %q, got %v", m.name, wantComment, got)
+	}
 }
 
 func initCollection(tb testing.TB, coll *mongo.Collection) {
@@ -2049,7 +3208,7 @@ func testAggregateWithOptions(mt *mtest.T, createIndex bool, opts options.Lister
 		_, err := indexView.CreateOne(context.Background(), mongo.IndexModel{
 			Keys: bson.D{{"x", 1}},
 		})
-		assert.Nil(mt, err, "CreateOne error: %v", err)
+		require.NoError(mt, err, "CreateOne error: %v", err)
 	}
 
 	pipeline := mongo.Pipeline{
@@ -2059,7 +3218,7 @@ func testAggregateWithOptions(mt *mtest.T, createIndex bool, opts options.Lister
 	}
 
 	cursor, err := mt.Coll.Aggregate(context.Background(), pipeline, opts)
-	assert.Nil(mt, err, "Aggregate error: %v", err)
+	require.NoError(mt, err, "Aggregate error: %v", err)
 
 	for i := 2; i < 5; i++ {
 		assert.True(mt, cursor.Next(context.Background()), "expected Next true, got false")
@@ -2067,7 +3226,7 @@ func testAggregateWithOptions(mt *mtest.T, createIndex bool, opts options.Lister
 		assert.Equal(mt, 1, len(elems), "expected doc with 1 element, got %v", cursor.Current)
 
 		num, err := cursor.Current.LookupErr("x")
-		assert.Nil(mt, err, "x not found in document %v", cursor.Current)
+		require.NoError(mt, err, "x not found in document %v", cursor.Current)
 		assert.Equal(mt, bson.TypeInt32, num.Type, "expected 'x' type %v, got %v", bson.TypeInt32, num.Type)
 		assert.Equal(mt, int32(i), num.Int32(), "expected x value %v, got %v", i, num.Int32())
 	}
@@ -2111,10 +3270,10 @@ func assertGetMoreCommandsAreMonitored(mt *mtest.T, cmdName string, cursorFn fun
 	mt.ClearEvents()
 
 	cursor, err := cursorFn()
-	assert.Nil(mt, err, "error creating cursor: %v", err)
+	require.NoError(mt, err, "error creating cursor: %v", err)
 	var docs []bson.D
 	err = cursor.All(context.Background(), &docs)
-	assert.Nil(mt, err, "All error: %v", err)
+	require.NoError(mt, err, "All error: %v", err)
 
 	// Only assert that the initial command and at least one getMore were sent. The exact number of getMore's required
 	// is not important.
@@ -2131,9 +3290,9 @@ func assertKillCursorsCommandsAreMonitored(mt *mtest.T, cmdName string, cursorFn
 	mt.ClearEvents()
 
 	cursor, err := cursorFn()
-	assert.Nil(mt, err, "error creating cursor: %v", err)
+	require.NoError(mt, err, "error creating cursor: %v", err)
 	err = cursor.Close(context.Background())
-	assert.Nil(mt, err, "Close error: %v", err)
+	require.NoError(mt, err, "Close error: %v", err)
 
 	evt := mt.GetStartedEvent()
 	assert.Equal(mt, cmdName, evt.CommandName, "expected command %q, got %q", cmdName, evt.CommandName)

@@ -47,8 +47,10 @@ type testContainer struct {
 	Tests []testCase
 }
 
-var connstringTestsDir = spectest.Path("connection-string/tests")
-var urioptionsTestDir = spectest.Path("uri-options/tests")
+var (
+	connstringTestsDir = spectest.Path("connection-string/tests")
+	urioptionsTestDir  = spectest.Path("uri-options/tests")
+)
 
 func (h *host) toString() string {
 	switch h.Type {
@@ -112,7 +114,7 @@ func runTest(t *testing.T, test testCase, warningsError bool) {
 	// URI options, but don't with some of the older things, we do a switch on the filename
 	// here. We are trying to not break existing user applications that have unrecognized
 	// options.
-	if test.Valid && !(test.Warning && warningsError) {
+	if test.Valid && (!test.Warning || !warningsError) {
 		require.NoError(t, err)
 	} else {
 		require.Error(t, err)
@@ -156,6 +158,11 @@ func runTest(t *testing.T, test testCase, warningsError bool) {
 // Test case for all connection string spec tests.
 func TestConnStringSpec(t *testing.T) {
 	for _, file := range spectest.FindJSONFilesInDir(t, connstringTestsDir) {
+		// The credential disclosure corpus does not use the connection string
+		// test schema. TestCredentialDisclosureCorpus runs it instead.
+		if file == "credential-disclosure.json" {
+			continue
+		}
 		runTestsInFile(t, connstringTestsDir, file, false)
 	}
 }
@@ -267,6 +274,8 @@ func verifyConnStringOptions(t *testing.T, cs *connstring.ConnString, options ma
 			require.Equal(t, value, float64(cs.ZlibLevel))
 		case "zstdcompressionlevel":
 			require.Equal(t, value, float64(cs.ZstdLevel))
+		case "tlsdisablecertificaterevocationcheck":
+			require.Equal(t, value, cs.SSLDisableCertificateRevocationCheck)
 		case "tlsdisableocspendpointcheck":
 			require.Equal(t, value, cs.SSLDisableOCSPEndpointCheck)
 		case "servermonitoringmode":
@@ -275,6 +284,10 @@ func verifyConnStringOptions(t *testing.T, cs *connstring.ConnString, options ma
 			require.Equal(t, value, float64(cs.Timeout/time.Millisecond))
 		case "maxconnecting":
 			require.Equal(t, value, float64(cs.MaxConnecting))
+		case "maxadaptiveretries":
+			require.Equal(t, value, float64(cs.MaxAdaptiveRetries))
+		case "enableoverloadretargeting":
+			require.Equal(t, value, cs.EnableOverloadRetargeting)
 		default:
 			opt, ok := cs.UnknownOptions[key]
 			require.True(t, ok)

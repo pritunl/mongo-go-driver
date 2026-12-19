@@ -99,9 +99,6 @@ func runTestFile(t *testing.T, filepath string, expectValidFail bool, opts ...*O
 	mtOpts := mtest.NewOptions().
 		RunOn(fileReqs...).
 		CreateClient(false)
-	if strings.Contains(filepath, "atlas-data-lake-testing") {
-		mtOpts.AtlasDataLake(true)
-	}
 	mt := mtest.New(t, mtOpts)
 
 	for _, testCase := range testCases {
@@ -110,7 +107,9 @@ func runTestFile(t *testing.T, filepath string, expectValidFail bool, opts ...*O
 			CreateClient(false)
 
 		mt.RunOpts(testCase.Description, mtOpts, func(mt *mtest.T) {
-			spectest.CheckSkip(mt.T)
+			spectest.CheckSkip(mt.T,
+				spectest.WithTopology(string(mtest.ClusterTopologyKind())),
+				spectest.WithServerVersion(mtest.ServerVersion()))
 
 			// Skip CSOT spec tests when SKIP_CSOT_TESTS=true. In Evergreen, we
 			// typically set that environment variable on Windows and macOS
@@ -295,7 +294,7 @@ func (tc *TestCase) Run(ls LoggerSkipper) error {
 	}
 
 	for idx, operation := range tc.Operations {
-		if err := operation.execute(testCtx, tc.loopDone); err != nil {
+		if _, err := operation.execute(testCtx, tc.loopDone); err != nil {
 			if isSkipTestError(err) {
 				ls.Skip(err)
 			}

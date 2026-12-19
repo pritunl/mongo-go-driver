@@ -17,6 +17,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/pritunl/mongo-go-driver/v2/internal/aws/credentials"
 	"github.com/pritunl/mongo-go-driver/v2/internal/csot"
 	"github.com/pritunl/mongo-go-driver/v2/mongo/address"
 	"github.com/pritunl/mongo-go-driver/v2/x/bsonx/bsoncore"
@@ -73,13 +74,19 @@ type Authenticator interface {
 
 // Cred is a user's credential.
 type Cred struct {
-	Source              string
-	Username            string
-	Password            string
-	PasswordSet         bool
-	Props               map[string]string
-	OIDCMachineCallback OIDCCallback
-	OIDCHumanCallback   OIDCCallback
+	Source                 string
+	Username               string
+	Password               string
+	PasswordSet            bool
+	Props                  map[string]string
+	OIDCMachineCallback    OIDCCallback
+	OIDCHumanCallback      OIDCCallback
+	AWSCredentialsProvider AWSCredentialsProvider
+}
+
+// AWSCredentialsProvider is the interface used to retrieve AWS credentials.
+type AWSCredentialsProvider interface {
+	Retrieve(ctx context.Context) (credentials.Value, error)
 }
 
 // Deployment is implemented by types that can select a server from a deployment.
@@ -219,8 +226,10 @@ func (SingleServerDeployment) GetServerSelectionTimeout() time.Duration {
 // ErrorProcessor, which is necessary for application operations.
 type SingleConnectionDeployment struct{ C *mnet.Connection }
 
-var _ Deployment = SingleConnectionDeployment{}
-var _ Server = SingleConnectionDeployment{}
+var (
+	_ Deployment = SingleConnectionDeployment{}
+	_ Server     = SingleConnectionDeployment{}
+)
 
 // SelectServer implements the Deployment interface. This method does not use the
 // description.SelectedServer provided and instead returns itself. The Connections returned from the

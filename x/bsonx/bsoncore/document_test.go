@@ -53,6 +53,13 @@ func TestDocument(t *testing.T) {
 				t.Errorf("Did not get expected error. got %v; want %v", got, want)
 			}
 		})
+		t.Run("ZeroLength", func(t *testing.T) {
+			want := ErrInvalidLength
+			got := Document{0x00, 0x00, 0x00, 0x00}.Validate()
+			if !compareErrors(got, want) {
+				t.Errorf("Did not get expected error. got %v; want %v", got, want)
+			}
+		})
 		t.Run("Invalid Element", func(t *testing.T) {
 			want := NewInsufficientBytesError(nil, nil)
 			r := make(Document, 9)
@@ -79,7 +86,8 @@ func TestDocument(t *testing.T) {
 			want error
 		}{
 			{"null", Document{'\x08', '\x00', '\x00', '\x00', '\x0A', 'x', '\x00', '\x00'}, nil},
-			{"subdocument",
+			{
+				"subdocument",
 				Document{
 					'\x15', '\x00', '\x00', '\x00',
 					'\x03',
@@ -89,7 +97,8 @@ func TestDocument(t *testing.T) {
 				},
 				nil,
 			},
-			{"array",
+			{
+				"array",
 				Document{
 					'\x15', '\x00', '\x00', '\x00',
 					'\x04',
@@ -163,7 +172,8 @@ func TestDocument(t *testing.T) {
 			want Value
 			err  error
 		}{
-			{"first",
+			{
+				"first",
 				Document{
 					'\x08', '\x00', '\x00', '\x00', '\x0A', 'x', '\x00', '\x00',
 				},
@@ -171,7 +181,8 @@ func TestDocument(t *testing.T) {
 				Value{Type: TypeNull, Data: []byte{}},
 				nil,
 			},
-			{"first-second",
+			{
+				"first-second",
 				Document{
 					'\x15', '\x00', '\x00', '\x00',
 					'\x03',
@@ -183,7 +194,8 @@ func TestDocument(t *testing.T) {
 				Value{Type: TypeNull, Data: []byte{}},
 				nil,
 			},
-			{"first-second-array",
+			{
+				"first-second-array",
 				Document{
 					'\x15', '\x00', '\x00', '\x00',
 					'\x04',
@@ -239,17 +251,23 @@ func TestDocument(t *testing.T) {
 			index uint
 			want  Element
 		}{
-			{"first",
+			{
+				"first",
 				Document{0xe, 0x0, 0x0, 0x0, 0xa, 0x78, 0x0, 0xa, 0x79, 0x0, 0xa, 0x7a, 0x0, 0x0},
-				0, Element{0x0a, 0x78, 0x00},
+				0,
+				Element{0x0a, 0x78, 0x00},
 			},
-			{"second",
+			{
+				"second",
 				Document{0xe, 0x0, 0x0, 0x0, 0xa, 0x78, 0x0, 0xa, 0x79, 0x0, 0xa, 0x7a, 0x0, 0x0},
-				1, Element{0x0a, 0x79, 0x00},
+				1,
+				Element{0x0a, 0x79, 0x00},
 			},
-			{"third",
+			{
+				"third",
 				Document{0xe, 0x0, 0x0, 0x0, 0xa, 0x78, 0x0, 0xa, 0x79, 0x0, 0xa, 0x7a, 0x0, 0x0},
-				2, Element{0x0a, 0x7a, 0x00},
+				2,
+				Element{0x0a, 0x7a, 0x00},
 			},
 		}
 
@@ -296,6 +314,12 @@ func TestDocument(t *testing.T) {
 				bytes.NewBuffer([]byte{}),
 				nil,
 				io.EOF,
+			},
+			{
+				"length below minimum",
+				bytes.NewBuffer([]byte{2, 0, 0, 0, 0}),
+				nil,
+				ErrInvalidLength,
 			},
 			{
 				"empty document",
@@ -492,10 +516,10 @@ func TestDocument_StringN_Multibyte(t *testing.T) {
 		{3, `{"`},
 		{4, `{"`},
 		{5, `{"`},
-		{6, `{"`},
+		{6, `{"𨉟`},
 		{7, `{"𨉟`},
 		{8, `{"𨉟`},
-		{9, `{"𨉟`},
+		{9, `{"𨉟呐`},
 		{10, `{"𨉟呐`},
 		{14, `{"𨉟呐㗂`},
 		{15, `{"𨉟呐㗂越`},

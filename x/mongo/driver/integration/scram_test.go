@@ -12,7 +12,6 @@ import (
 	"os"
 	"testing"
 
-	"github.com/pritunl/mongo-go-driver/v2/internal/driverutil"
 	"github.com/pritunl/mongo-go-driver/v2/internal/integtest"
 	"github.com/pritunl/mongo-go-driver/v2/internal/serverselector"
 	"github.com/pritunl/mongo-go-driver/v2/mongo/options"
@@ -39,13 +38,9 @@ func TestSCRAM(t *testing.T) {
 	noerr(t, err)
 	defer serverConnection.Close()
 
-	if !driverutil.VersionRangeIncludes(*serverConnection.Description().WireVersion, 7) {
-		t.Skip("Skipping because MongoDB 4.0 is needed for SCRAM-SHA-256")
-	}
-
 	// Unicode constants for testing
-	var romanFour = "\u2163" // ROMAN NUMERAL FOUR -> SASL prepped is "IV"
-	var romanNine = "\u2168" // ROMAN NUMERAL NINE -> SASL prepped is "IX"
+	romanFour := "\u2163" // ROMAN NUMERAL FOUR -> SASL prepped is "IV"
+	romanNine := "\u2168" // ROMAN NUMERAL NINE -> SASL prepped is "IX"
 
 	testUsers := []scramTestCase{
 		// SCRAM spec test steps 1-3
@@ -112,7 +107,6 @@ func TestSCRAM(t *testing.T) {
 			},
 		)
 	}
-
 }
 
 func hasAuthMech(mechs []string, m string) bool {

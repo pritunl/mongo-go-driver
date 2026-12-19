@@ -5,7 +5,6 @@
 // a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
 
 //go:build cse
-// +build cse
 
 package mongocrypt
 
@@ -15,6 +14,7 @@ package mongocrypt
 // #include <mongocrypt.h>
 // #include <stdlib.h>
 import "C"
+
 import (
 	"context"
 	"errors"
@@ -24,6 +24,7 @@ import (
 	"unsafe"
 
 	"github.com/pritunl/mongo-go-driver/v2/bson"
+	"github.com/pritunl/mongo-go-driver/v2/internal/aws/credentials"
 	"github.com/pritunl/mongo-go-driver/v2/internal/httputil"
 	"github.com/pritunl/mongo-go-driver/v2/x/bsonx/bsoncore"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/auth/creds"
@@ -63,8 +64,16 @@ func NewMongoCrypt(opts *options.MongoCryptOptions) (*MongoCrypt, error) {
 	if needsKmsProvider(opts.KmsProviders, "gcp") {
 		kmsProviders["gcp"] = creds.NewGCPCredentialProvider(httpClient)
 	}
+	awsCredentialsProvider := opts.AWSCredentialsProvider
 	if needsKmsProvider(opts.KmsProviders, "aws") {
-		kmsProviders["aws"] = creds.NewAWSCredentialProvider(httpClient)
+		var providers []credentials.Provider
+		if awsCredentialsProvider != nil {
+			providers = append(providers, awsCredentialsProvider)
+		}
+		kmsProviders["aws"] = creds.AWSCredentialDocSource{Creds: creds.NewAWSCredentials(httpClient, providers...)}
+	} else if awsCredentialsProvider != nil {
+		return nil, fmt.Errorf("can only provide a custom AWS credential provider " +
+			"when the state machine is configured for automatic AWS credential fetching")
 	}
 	if needsKmsProvider(opts.KmsProviders, "azure") {
 		kmsProviders["azure"] = creds.NewAzureCredentialProvider(httpClient)
@@ -308,6 +317,55 @@ func (m *MongoCrypt) createExplicitEncryptionContext(opts *options.ExplicitEncry
 
 		if ok := C.mongocrypt_ctx_setopt_algorithm_range(ctx.wrapped, mongocryptBinary.wrapped); !ok {
 			return nil, ctx.createErrorFromStatus()
+		}
+	}
+
+	if opts.StringOptions != nil {
+		idx, mongocryptDoc := bsoncore.AppendDocumentStart(nil)
+		if opts.StringOptions.Substring != nil {
+			substringIdx, substringDoc := bsoncore.AppendDocumentStart(nil)
+			substringDoc = bsoncore.AppendInt32Element(substringDoc, "strMaxLength", opts.StringOptions.Substring.StrMaxLength)
+			substringDoc = bsoncore.AppendInt32Element(substringDoc, "strMinQueryLength", opts.StringOptions.Substring.StrMinQueryLength)
+			substringDoc = bsoncore.AppendInt32Element(substringDoc, "strMaxQueryLength", opts.StringOptions.Substring.StrMaxQueryLength)
+			substringDoc, err := bsoncore.AppendDocumentEnd(substringDoc, substringIdx)
+			if err != nil {
+				return nil, fmt.Errorf("error building substring doc: %w", err)
+			}
+			mongocryptDoc = bsoncore.AppendDocumentElement(mongocryptDoc, "substring", substringDoc)
+		}
+		if opts.StringOptions.Prefix != nil {
+			prefixIdx, prefixDoc := bsoncore.AppendDocumentStart(nil)
+			prefixDoc = bsoncore.AppendInt32Element(prefixDoc, "strMinQueryLength", opts.StringOptions.Prefix.StrMinQueryLength)
+			prefixDoc = bsoncore.AppendInt32Element(prefixDoc, "strMaxQueryLength", opts.StringOptions.Prefix.StrMaxQueryLength)
+			prefixDoc, err := bsoncore.AppendDocumentEnd(prefixDoc, prefixIdx)
+			if err != nil {
+				return nil, fmt.Errorf("error building prefix doc: %w", err)
+			}
+			mongocryptDoc = bsoncore.AppendDocumentElement(mongocryptDoc, "prefix", prefixDoc)
+		}
+		if opts.StringOptions.Suffix != nil {
+			suffixIdx, suffixDoc := bsoncore.AppendDocumentStart(nil)
+			suffixDoc = bsoncore.AppendInt32Element(suffixDoc, "strMinQueryLength", opts.StringOptions.Suffix.StrMinQueryLength)
+			suffixDoc = bsoncore.AppendInt32Element(suffixDoc, "strMaxQueryLength", opts.StringOptions.Suffix.StrMaxQueryLength)
+			suffixDoc, err := bsoncore.AppendDocumentEnd(suffixDoc, suffixIdx)
+			if err != nil {
+				return nil, fmt.Errorf("error building suffix doc: %w", err)
+			}
+			mongocryptDoc = bsoncore.AppendDocumentElement(mongocryptDoc, "suffix", suffixDoc)
+		}
+		mongocryptDoc = bsoncore.AppendBooleanElement(mongocryptDoc, "caseSensitive", opts.StringOptions.CaseSensitive)
+		mongocryptDoc = bsoncore.AppendBooleanElement(mongocryptDoc, "diacriticSensitive", opts.StringOptions.DiacriticSensitive)
+
+		mongocryptDoc, err := bsoncore.AppendDocumentEnd(mongocryptDoc, idx)
+		if err != nil {
+			return nil, fmt.Errorf("error building string options doc: %w", err)
+		}
+
+		mongocryptBinary := newBinaryFromBytes(mongocryptDoc)
+		defer mongocryptBinary.close()
+
+		if ok := C.mongocrypt_ctx_setopt_algorithm_text(ctx.wrapped, mongocryptBinary.wrapped); !ok {
+			return nil, fmt.Errorf("error setting string algorithm option: %w", ctx.createErrorFromStatus())
 		}
 	}
 

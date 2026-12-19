@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"regexp"
 	"sync"
 	"testing"
@@ -19,10 +20,10 @@ import (
 	"github.com/pritunl/mongo-go-driver/v2/internal/assert"
 	"github.com/pritunl/mongo-go-driver/v2/internal/csot"
 	"github.com/pritunl/mongo-go-driver/v2/internal/eventtest"
+	"github.com/pritunl/mongo-go-driver/v2/internal/handshake/operation"
 	"github.com/pritunl/mongo-go-driver/v2/internal/require"
 	"github.com/pritunl/mongo-go-driver/v2/mongo/address"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver"
-	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/operation"
 )
 
 func TestNewPool(t *testing.T) {
@@ -483,7 +484,14 @@ func TestPool_checkOut(t *testing.T) {
 		require.NoError(t, err)
 
 		_, err = p.checkOut(context.Background())
-		var want error = ConnectionError{Wrapped: dialErr, init: true, message: "failed to connect to testaddr:27017"}
+		want := driver.Error{
+			Labels: []string{driver.ErrSystemOverloadedError, driver.ErrRetryableError, driver.NetworkError},
+			Wrapped: ConnectionError{
+				Wrapped: dialErr,
+				init:    true,
+				message: "failed to connect to testaddr:27017",
+			},
+		}
 		assert.Equalf(t, want, err, "should return error from calling checkOut()")
 		// If a connection initialization error occurs during checkOut, removing and closing the
 		// failed connection both happen asynchronously with the checkOut. Wait for up to 2s for
@@ -620,14 +628,15 @@ func TestPool_checkOut(t *testing.T) {
 		require.NoError(t, err)
 
 		_, err = p.checkOut(context.Background())
-		assert.IsTypef(t, ConnectionError{}, err, "expected a ConnectionError")
-		if err, ok := err.(ConnectionError); ok {
-			assert.Containsf(
-				t,
-				err.Unwrap().Error(),
-				"unable to write wire message to network: Write error",
-				"expected error to contain string")
-		}
+		require.IsTypef(t, driver.Error{}, err, "expected a driver.Error")
+		driverErr := err.(driver.Error)
+		require.IsTypef(t, ConnectionError{}, driverErr.Wrapped, "expected a ConnectionError")
+		connErr := driverErr.Wrapped.(ConnectionError)
+		assert.Containsf(
+			t,
+			connErr.Unwrap().Error(),
+			"unable to write wire message to network: Write error",
+			"expected error to contain string")
 		assert.Equalf(t, 0, p.availableConnectionCount(), "pool should have 0 available connections")
 		// On connect() failure, the connection is removed and closed after delivering the error
 		// to checkOut(), so it may still count toward the total connection count briefly. Wait
@@ -788,7 +797,8 @@ func TestPool_checkOut(t *testing.T) {
 		// checkOut() completes is within 100ms.
 		var start time.Time
 		go func() {
-			c.close()
+			require.NoError(t, c.close())
+
 			start = time.Now()
 			err := p.checkIn(c)
 			require.NoError(t, err)
@@ -1214,6 +1224,17 @@ func TestBackgroundRead(t *testing.T) {
 		close(errsCh) // this line causes a double close if BGReadCallback is ever called.
 	})
 	t.Run("timeout reading message header, successful background read", func(t *testing.T) {
+		if os.Getenv("DOCKER_RUNNING") != "" {
+			// Won't fix (GODRIVER-3559): This test relies on the server goroutine's
+			// time.Sleep(timeout*2) firing strictly after the client's timeout deadline.
+			// The 2x margin assumes negligible delay between TCP connection establishment
+			// (when the server goroutine starts sleeping) and when SetReadDeadline is called.
+			// In Docker, goroutine scheduling jitter can push that gap past 10ms, causing the
+			// server to send data before the client's deadline fires. The test logic cannot
+			// be made robust without replacing time.Sleep with explicit synchronization,
+			// which would change what is being tested.
+			t.Skip("Skipping in Docker: goroutine scheduling jitter makes the 2x timeout margin unreliable.")
+		}
 		errsCh := make(chan []error)
 		var originalCallback func(string, time.Time, time.Time, []error, bool)
 		originalCallback, BGReadCallback = BGReadCallback, newBGReadCallback(errsCh)
@@ -1508,6 +1529,18 @@ func TestPool_PoolMonitor(t *testing.T) {
 	t.Parallel()
 
 	t.Run("records durations", func(t *testing.T) {
+		if os.Getenv("DOCKER_RUNNING") != "" {
+			// Won't fix (GODRIVER-3559): This test requires the TCP listener to be closed by
+			// bootstrapConnections before the second checkOut dials. bootstrapConnections
+			// closes the listener in a goroutine immediately after go run(c), but in Docker,
+			// the goroutine may not be rescheduled within the 10ms custom-dialer sleep,
+			// leaving the listener open when the dial fires. The Linux TCP stack then
+			// completes the 3-way handshake into the accept queue before l.Close() is called,
+			// so net.Dial returns a connected socket and checkOut succeeds instead of
+			// failing. bootstrapConnections is required to expose the listener's closed
+			// signal for a fix.
+			t.Skip("Skipping in Docker: Linux TCP accept-queue race causes second checkOut to succeed.")
+		}
 		t.Parallel()
 
 		cleanup := make(chan struct{})

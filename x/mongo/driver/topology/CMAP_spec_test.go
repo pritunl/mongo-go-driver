@@ -21,10 +21,10 @@ import (
 
 	"github.com/pritunl/mongo-go-driver/v2/bson"
 	"github.com/pritunl/mongo-go-driver/v2/event"
+	"github.com/pritunl/mongo-go-driver/v2/internal/handshake/operation"
 	"github.com/pritunl/mongo-go-driver/v2/internal/require"
 	"github.com/pritunl/mongo-go-driver/v2/internal/spectest"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/mnet"
-	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/operation"
 )
 
 // skippedTestDescriptions is a collection of test descriptions that the test runner will skip. The
@@ -428,6 +428,7 @@ func runOperationInThread(t *testing.T, operation map[string]any, testInfo *test
 		}
 
 		for {
+			// nolint:staticcheck // QF1006: staticcheck solution onflicts with revive
 			if atomic.LoadInt32(&thread.JobsCompleted) == atomic.LoadInt32(&thread.JobsAssigned) {
 				break
 			}

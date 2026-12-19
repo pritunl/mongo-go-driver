@@ -8,10 +8,12 @@ package integration
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -19,19 +21,23 @@ import (
 	"github.com/pritunl/mongo-go-driver/v2/bson"
 	"github.com/pritunl/mongo-go-driver/v2/event"
 	"github.com/pritunl/mongo-go-driver/v2/internal/assert"
+	"github.com/pritunl/mongo-go-driver/v2/internal/assert/assertbson"
 	"github.com/pritunl/mongo-go-driver/v2/internal/eventtest"
 	"github.com/pritunl/mongo-go-driver/v2/internal/failpoint"
-	"github.com/pritunl/mongo-go-driver/v2/internal/handshake"
 	"github.com/pritunl/mongo-go-driver/v2/internal/integration/mtest"
 	"github.com/pritunl/mongo-go-driver/v2/internal/integtest"
 	"github.com/pritunl/mongo-go-driver/v2/internal/require"
+	"github.com/pritunl/mongo-go-driver/v2/internal/testutil"
 	"github.com/pritunl/mongo-go-driver/v2/mongo"
 	"github.com/pritunl/mongo-go-driver/v2/mongo/options"
 	"github.com/pritunl/mongo-go-driver/v2/mongo/readpref"
 	"github.com/pritunl/mongo-go-driver/v2/mongo/writeconcern"
+	"github.com/pritunl/mongo-go-driver/v2/version"
 	"github.com/pritunl/mongo-go-driver/v2/x/bsonx/bsoncore"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver"
+	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/session"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/wiremessage"
+	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/xoptions"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -70,8 +76,10 @@ type slowConnDialer struct {
 	delay  time.Duration
 }
 
-var slowConnDialerDelay = 300 * time.Millisecond
-var reducedHeartbeatInterval = 500 * time.Millisecond
+var (
+	slowConnDialerDelay      = 300 * time.Millisecond
+	reducedHeartbeatInterval = 500 * time.Millisecond
+)
 
 func newSlowConnDialer(delay time.Duration) *slowConnDialer {
 	return &slowConnDialer{
@@ -225,7 +233,7 @@ func TestClient(t *testing.T) {
 			testCases := []struct {
 				name             string
 				filter           bson.D
-				hasTestDb        bool
+				hasTestDB        bool
 				minServerVersion string
 			}{
 				{"empty", bson.D{}, true, ""},
@@ -244,12 +252,12 @@ func TestClient(t *testing.T) {
 
 					var found bool
 					for _, db := range res.Databases {
-						if db.Name == mtest.TestDb {
+						if db.Name == mtest.TestDB {
 							found = true
 							break
 						}
 					}
-					assert.Equal(mt, tc.hasTestDb, found, "expected to find test db: %v, found: %v", tc.hasTestDb, found)
+					assert.Equal(mt, tc.hasTestDB, found, "expected to find test db: %v, found: %v", tc.hasTestDB, found)
 				})
 			}
 		})
@@ -263,7 +271,8 @@ func TestClient(t *testing.T) {
 			evt := mt.GetStartedEvent()
 			assert.Equal(mt, "listDatabases", evt.CommandName, "expected ")
 
-			expectedDoc := bsoncore.BuildDocumentFromElements(nil,
+			expectedDoc := bsoncore.BuildDocumentFromElements(
+				nil,
 				bsoncore.AppendBooleanElement(nil, "nameOnly", true),
 				bsoncore.AppendBooleanElement(nil, "authorizedDatabases", true),
 			)
@@ -276,7 +285,7 @@ func TestClient(t *testing.T) {
 			testCases := []struct {
 				name             string
 				filter           bson.D
-				hasTestDb        bool
+				hasTestDB        bool
 				minServerVersion string
 			}{
 				{"no filter", bson.D{}, true, ""},
@@ -295,12 +304,12 @@ func TestClient(t *testing.T) {
 
 					var found bool
 					for _, db := range dbs {
-						if db == mtest.TestDb {
+						if db == mtest.TestDB {
 							found = true
 							break
 						}
 					}
-					assert.Equal(mt, tc.hasTestDb, found, "expected to find test db: %v, found: %v", tc.hasTestDb, found)
+					assert.Equal(mt, tc.hasTestDB, found, "expected to find test db: %v, found: %v", tc.hasTestDB, found)
 				})
 			}
 		})
@@ -314,7 +323,8 @@ func TestClient(t *testing.T) {
 			evt := mt.GetStartedEvent()
 			assert.Equal(mt, "listDatabases", evt.CommandName, "expected ")
 
-			expectedDoc := bsoncore.BuildDocumentFromElements(nil,
+			expectedDoc := bsoncore.BuildDocumentFromElements(
+				nil,
 				bsoncore.AppendBooleanElement(nil, "nameOnly", true),
 				bsoncore.AppendBooleanElement(nil, "authorizedDatabases", true),
 			)
@@ -379,7 +389,9 @@ func TestClient(t *testing.T) {
 				sess, err := mt.Client.StartSession(tc.opts)
 				assert.Nil(mt, err, "StartSession error: %v", err)
 				defer sess.EndSession(context.Background())
-				consistent := sess.ClientSession().Consistent
+				clientSession := testutil.GetUnexportedFieldAs[*session.Client](sess, "clientSession")
+
+				consistent := clientSession.Consistent
 				assert.Equal(mt, tc.consistent, consistent, "expected consistent to be %v, got %v", tc.consistent, consistent)
 			})
 		}
@@ -456,26 +468,27 @@ func TestClient(t *testing.T) {
 		err := mt.Client.Ping(context.Background(), mtest.PrimaryRp)
 		assert.Nil(mt, err, "Ping error: %v", err)
 
-		msgPairs := mt.GetProxiedMessages()
-		assert.True(mt, len(msgPairs) >= 2, "expected at least 2 events sent, got %v", len(msgPairs))
+		want := mustMarshalBSON(bson.D{
+			{Key: "application", Value: bson.D{
+				bson.E{Key: "name", Value: "foo"},
+			}},
+			{Key: "driver", Value: bson.D{
+				{Key: "name", Value: "mongo-go-driver"},
+				{Key: "version", Value: version.Driver},
+			}},
+			{Key: "os", Value: bson.D{
+				{Key: "type", Value: runtime.GOOS},
+				{Key: "architecture", Value: runtime.GOARCH},
+			}},
+			{Key: "platform", Value: runtime.Version()},
+		})
 
-		// First two messages should be connection handshakes: one for the heartbeat connection and the other for the
-		// application connection.
-		for idx, pair := range msgPairs[:2] {
-			helloCommand := handshake.LegacyHello
-			//  Expect "hello" command name with API version.
-			if os.Getenv("REQUIRE_API_VERSION") == "true" {
-				helloCommand = "hello"
-			}
-			assert.Equal(mt, pair.CommandName, helloCommand, "expected command name %s at index %d, got %s", helloCommand, idx,
-				pair.CommandName)
+		for i := 0; i < 2; i++ {
+			message := mt.GetProxyCapture().TryNext()
+			require.NotNil(mt, message, "expected handshake message, got nil")
 
-			sent := pair.Sent
-			appNameVal, err := sent.Command.LookupErr("client", "application", "name")
-			assert.Nil(mt, err, "expected command %s at index %d to contain app name", sent.Command, idx)
-			appName := appNameVal.StringValue()
-			assert.Equal(mt, testAppName, appName, "expected app name %v at index %d, got %v", testAppName, idx,
-				appName)
+			clientMetadata := clientMetadataFromHandshake(mt, message.Sent.Command)
+			assertbson.EqualDocument(mt, want, clientMetadata)
 		}
 	})
 
@@ -604,24 +617,32 @@ func TestClient(t *testing.T) {
 		err := mt.Client.Ping(context.Background(), mtest.PrimaryRp)
 		assert.Nil(mt, err, "Ping error: %v", err)
 
-		msgPairs := mt.GetProxiedMessages()
-		assert.True(mt, len(msgPairs) >= 3, "expected at least 3 events, got %v", len(msgPairs))
+		proxyCapture := mt.GetProxyCapture()
 
 		// The first message should be a connection handshake.
-		pair := msgPairs[0]
-		assert.Equal(mt, handshake.LegacyHello, pair.CommandName, "expected command name %s at index 0, got %s",
-			handshake.LegacyHello, pair.CommandName)
-		assert.Equal(mt, wiremessage.OpQuery, pair.Sent.OpCode,
-			"expected 'OP_QUERY' OpCode in wire message, got %q", pair.Sent.OpCode.String())
+		firstMessage := proxyCapture.TryNext()
+		require.NotNil(mt, firstMessage, "expected handshake message, got nil")
 
-		// Look for a saslContinue in the remaining proxied messages and assert that it uses the OP_MSG OpCode, as wire
-		// version is now known to be >= 6.
+		assert.True(t, firstMessage.IsHandshake())
+
+		opCode := firstMessage.Sent.OpCode
+		assert.Equal(mt, wiremessage.OpQuery, opCode,
+			"expected 'OP_MSG' OpCode in wire message, got %q", opCode.String())
+
+		// Look for a saslContinue in the remaining proxied messages and assert that
+		// it uses the OP_MSG OpCode, as wire version is now known to be >= 6.
 		var saslContinueFound bool
-		for _, pair := range msgPairs[1:] {
-			if pair.CommandName == "saslContinue" {
+		for {
+			message := proxyCapture.TryNext()
+			if message == nil {
+				break
+			}
+
+			if message.CommandName == "saslContinue" {
 				saslContinueFound = true
-				assert.Equal(mt, wiremessage.OpMsg, pair.Sent.OpCode,
-					"expected 'OP_MSG' OpCode in wire message, got %s", pair.Sent.OpCode.String())
+				opCode := message.Sent.OpCode
+				assert.Equal(mt, wiremessage.OpMsg, opCode,
+					"expected 'OP_MSG' OpCode in wire message, got %q", opCode.String())
 				break
 			}
 		}
@@ -634,18 +655,18 @@ func TestClient(t *testing.T) {
 		err := mt.Client.Ping(context.Background(), mtest.PrimaryRp)
 		assert.Nil(mt, err, "Ping error: %v", err)
 
-		msgPairs := mt.GetProxiedMessages()
-		assert.True(mt, len(msgPairs) >= 3, "expected at least 3 events, got %v", len(msgPairs))
-
 		// First three messages should be connection handshakes: one for the heartbeat connection, another for the
 		// application connection, and a final one for the RTT monitor connection.
-		for idx, pair := range msgPairs[:3] {
-			assert.Equal(mt, "hello", pair.CommandName, "expected command name 'hello' at index %d, got %s", idx,
-				pair.CommandName)
+		for idx := 0; idx < 3; idx++ {
+			message := mt.GetProxyCapture().TryNext()
+			require.NotNil(mt, message, "expected handshake message, got nil")
+
+			assert.True(t, message.IsHandshake())
 
 			// Assert that appended OpCode is OP_MSG when API version is set.
-			assert.Equal(mt, wiremessage.OpMsg, pair.Sent.OpCode,
-				"expected 'OP_MSG' OpCode in wire message, got %q", pair.Sent.OpCode.String())
+			opCode := message.Sent.OpCode
+			assert.Equal(mt, wiremessage.OpMsg, opCode,
+				"expected 'OP_MSG' OpCode in wire message, got %q", opCode.String())
 		}
 	})
 
@@ -724,7 +745,7 @@ func TestClient(t *testing.T) {
 func TestClient_BulkWrite(t *testing.T) {
 	mt := mtest.New(t, noClientOpts)
 
-	mtBulkWriteOpts := mtest.NewOptions().MinServerVersion("8.0").AtlasDataLake(false).ClientType(mtest.Pinned)
+	mtBulkWriteOpts := mtest.NewOptions().MinServerVersion("8.0").ClientType(mtest.Pinned)
 	mt.RunOpts("bulk write with nil filter", mtBulkWriteOpts, func(mt *mtest.T) {
 		mt.Parallel()
 
@@ -838,9 +859,102 @@ func TestClient_BulkWrite(t *testing.T) {
 		}
 
 		_, err := mt.Client.BulkWrite(context.Background(), writes)
-		require.NoError(t, err)
-		assert.Equal(t, 2, bulkWrites, "expected %d bulkWrites, got %d", 2, bulkWrites)
+		require.NoError(mt, err)
+		assert.Equal(mt, 2, bulkWrites, "expected %d bulkWrites, got %d", 2, bulkWrites)
 	})
+}
+
+func TestClient_BulkWrite_AddCommandFields(t *testing.T) {
+	newOpts := func(option bson.D) *options.ClientBulkWriteOptionsBuilder {
+		opts := options.ClientBulkWrite()
+		err := xoptions.SetInternalClientBulkWriteOptions(opts, "addCommandFields", option)
+		require.NoError(t, err, "unexpected error: %v", err)
+		return opts
+	}
+
+	marshalValue := func(val interface{}) bson.RawValue {
+		t.Helper()
+
+		valType, data, err := bson.MarshalValue(val)
+		require.NoError(t, err, "MarshalValue error: %v", err)
+		return bson.RawValue{
+			Type:  valType,
+			Value: data,
+		}
+	}
+
+	models := []struct {
+		name  string
+		model mongo.ClientWriteModel
+	}{
+		{
+			name:  "insert one",
+			model: mongo.NewClientInsertOneModel().SetDocument(bson.D{{"x", 1}}),
+		},
+		{
+			name:  "update one",
+			model: mongo.NewClientUpdateOneModel().SetFilter(bson.D{{"x", 1}}).SetUpdate(bson.D{{"$set", bson.D{{"x", 3.14159}}}}),
+		},
+		{
+			name:  "update many",
+			model: mongo.NewClientUpdateManyModel().SetFilter(bson.D{{"x", 1}}).SetUpdate(bson.D{{"$set", bson.D{{"x", 3.14159}}}}),
+		},
+		{
+			name:  "replace one",
+			model: mongo.NewClientReplaceOneModel().SetFilter(bson.D{{"x", 1}}).SetReplacement(bson.D{{"x", 3.14159}}),
+		},
+		{
+			name:  "delete one",
+			model: mongo.NewClientDeleteOneModel().SetFilter(bson.D{{"x", 1}}),
+		},
+		{
+			name:  "delete many",
+			model: mongo.NewClientDeleteManyModel().SetFilter(bson.D{{"x", 1}}),
+		},
+	}
+
+	testCases := []struct {
+		name     string
+		opts     *options.ClientBulkWriteOptionsBuilder
+		expected bson.RawValue
+	}{
+		{
+			name:     "empty",
+			opts:     options.ClientBulkWrite(),
+			expected: bson.RawValue{},
+		},
+		{
+			name:     "false",
+			opts:     newOpts(bson.D{{"bypassEmptyTsReplacement", false}}),
+			expected: marshalValue(false),
+		},
+		{
+			name:     "true",
+			opts:     newOpts(bson.D{{"bypassEmptyTsReplacement", true}}),
+			expected: marshalValue(true),
+		},
+	}
+
+	mtBulkWriteOpts := mtest.NewOptions().MinServerVersion("8.0").ClientType(mtest.Pinned)
+	mt := mtest.New(t, noClientOpts)
+	for _, m := range models {
+		for _, tc := range testCases {
+			mt.RunOpts(fmt.Sprintf("%s %s", m.name, tc.name), mtBulkWriteOpts, func(mt *mtest.T) {
+				mt.Parallel()
+
+				writes := []mongo.ClientBulkWrite{{
+					Database:   "foo",
+					Collection: "bar",
+					Model:      m.model,
+				}}
+				_, err := mt.Client.BulkWrite(context.Background(), writes, tc.opts)
+				require.NoError(mt, err, "BulkWrite error: %v", err)
+				evt := mt.GetStartedEvent()
+				val := evt.Command.Lookup("bypassEmptyTsReplacement")
+				assert.Equal(mt, tc.expected, val, "expected bypassEmptyTsReplacement to be %s", tc.expected.String())
+			})
+		}
+	}
 }
 
 func TestClient_BSONOptions(t *testing.T) {
@@ -852,6 +966,8 @@ func TestClient_BSONOptions(t *testing.T) {
 		A string
 		B string `json:"x"`
 		C string `json:"y" bson:"3"`
+		D string `json:"oe,omitempty"`
+		E string `json:"oz,omitzero"`
 	}
 
 	type omitemptyTest struct {
@@ -896,6 +1012,7 @@ func TestClient_BSONOptions(t *testing.T) {
 				AppendString("a", "apple").
 				AppendString("x", "banana").
 				AppendString("3", "carrot").
+				AppendString("oz", ""). // driver does not yet respect json omitzero tags
 				Build()),
 		},
 		{
@@ -1015,6 +1132,15 @@ func TestClient_BSONOptions(t *testing.T) {
 			want:       &bson.D{{Key: "doc", Value: bson.M{"a": int64(1)}}},
 		},
 		{
+			name: "DefaultDocumentMap",
+			bsonOpts: &options.BSONOptions{
+				DefaultDocumentMap: true,
+			},
+			doc:        bson.D{{Key: "doc", Value: bson.D{{Key: "a", Value: int64(1)}}}},
+			decodeInto: func() any { return &bson.D{} },
+			want:       &bson.D{{Key: "doc", Value: map[string]any{"a": int64(1)}}},
+		},
+		{
 			name: "UseLocalTimeZone",
 			bsonOpts: &options.BSONOptions{
 				UseLocalTimeZone: true,
@@ -1062,31 +1188,43 @@ func TestClient_BSONOptions(t *testing.T) {
 
 	for _, tc := range testCases {
 		opts := mtest.NewOptions().ClientOptions(
-			options.Client().SetBSONOptions(tc.bsonOpts))
+			options.Client().SetBSONOptions(tc.bsonOpts),
+		)
 		mt.RunOpts(tc.name, opts, func(mt *mtest.T) {
-			res, err := mt.Coll.InsertOne(context.Background(), tc.doc)
-			require.NoError(mt, err, "InsertOne error")
+			for _, collName := range []string{"default", "cloned"} {
+				collName := collName
+				mt.Run(collName, func(mt *mtest.T) {
+					coll := mt.Coll
+					if collName == "cloned" {
+						coll = mt.Coll.Clone()
+					}
 
-			sr := mt.Coll.FindOne(
-				context.Background(),
-				bson.D{{Key: "_id", Value: res.InsertedID}},
-				// Exclude the auto-generated "_id" field so we can make simple
-				// assertions on the return value.
-				options.FindOne().SetProjection(bson.D{{Key: "_id", Value: 0}}))
+					res, err := coll.InsertOne(context.Background(), tc.doc)
+					require.NoError(mt, err, "InsertOne error")
 
-			if tc.want != nil {
-				got := tc.decodeInto()
-				err := sr.Decode(got)
-				require.NoError(mt, err, "Decode error")
+					// Exclude the auto-generated "_id" field so we can make
+					// simple assertions on the return value.
+					sr := coll.FindOne(
+						context.Background(),
+						bson.D{{Key: "_id", Value: res.InsertedID}},
+						options.FindOne().SetProjection(bson.D{{Key: "_id", Value: 0}}),
+					)
 
-				assert.Equal(mt, tc.want, got, "expected and actual decoded result are different")
-			}
+					if tc.want != nil {
+						got := tc.decodeInto()
+						err := sr.Decode(got)
+						require.NoError(mt, err, "Decode error")
 
-			if tc.wantRaw != nil {
-				got, err := sr.Raw()
-				require.NoError(mt, err, "Raw error")
+						assert.Equal(mt, tc.want, got, "expected and actual decoded result are different")
+					}
 
-				assert.EqualBSON(mt, tc.wantRaw, got)
+					if tc.wantRaw != nil {
+						got, err := sr.Raw()
+						require.NoError(mt, err, "Raw error")
+
+						assertbson.EqualDocument(mt, tc.wantRaw, got)
+					}
+				})
 			}
 		})
 	}
@@ -1094,36 +1232,48 @@ func TestClient_BSONOptions(t *testing.T) {
 	opts := mtest.NewOptions().ClientOptions(
 		options.Client().SetBSONOptions(&options.BSONOptions{
 			ObjectIDAsHexString: true,
-		}))
+		}),
+	)
 	mt.RunOpts("ObjectIDAsHexString", opts, func(mt *mtest.T) {
-		res, err := mt.Coll.InsertOne(context.Background(), bson.D{{"x", 42}})
-		require.NoError(mt, err, "InsertOne error")
+		for _, collName := range []string{"default", "cloned"} {
+			collName := collName
+			mt.Run(collName, func(mt *mtest.T) {
+				coll := mt.Coll
+				if collName == "cloned" {
+					coll = mt.Coll.Clone()
+				}
 
-		sr := mt.Coll.FindOne(
-			context.Background(),
-			bson.D{{Key: "_id", Value: res.InsertedID}},
-		)
+				res, err := coll.InsertOne(context.Background(), bson.D{{"x", 42}})
+				require.NoError(mt, err, "InsertOne error")
 
-		type data struct {
-			ID string `bson:"_id"`
-			X  int    `bson:"x"`
+				sr := coll.FindOne(
+					context.Background(),
+					bson.D{{Key: "_id", Value: res.InsertedID}},
+				)
+
+				type data struct {
+					ID string `bson:"_id"`
+					X  int    `bson:"x"`
+				}
+				var got data
+
+				err = sr.Decode(&got)
+				require.NoError(mt, err, "Decode error")
+
+				want := data{
+					ID: res.InsertedID.(bson.ObjectID).Hex(),
+					X:  42,
+				}
+				assert.Equal(mt, want, got, "expected and actual decoded result are different")
+			})
 		}
-		var got data
-
-		err = sr.Decode(&got)
-		require.NoError(mt, err, "Decode error")
-
-		want := data{
-			ID: res.InsertedID.(bson.ObjectID).Hex(),
-			X:  42,
-		}
-		assert.Equal(mt, want, got, "expected and actual decoded result are different")
 	})
 
 	opts = mtest.NewOptions().ClientOptions(
 		options.Client().SetBSONOptions(&options.BSONOptions{
 			ErrorOnInlineDuplicates: true,
-		}))
+		}),
+	)
 	mt.RunOpts("ErrorOnInlineDuplicates", opts, func(mt *mtest.T) {
 		type inlineDupInner struct {
 			A string
@@ -1134,13 +1284,23 @@ func TestClient_BSONOptions(t *testing.T) {
 			B *inlineDupInner `bson:"b,inline"`
 		}
 
-		_, err := mt.Coll.InsertOne(context.Background(), inlineDupOuter{
-			A: "outer",
-			B: &inlineDupInner{
-				A: "inner",
-			},
-		})
-		require.Error(mt, err, "expected InsertOne to return an error")
+		for _, collName := range []string{"default", "cloned"} {
+			collName := collName
+			mt.Run(collName, func(mt *mtest.T) {
+				coll := mt.Coll
+				if collName == "cloned" {
+					coll = mt.Coll.Clone()
+				}
+
+				_, err := coll.InsertOne(context.Background(), inlineDupOuter{
+					A: "outer",
+					B: &inlineDupInner{
+						A: "inner",
+					},
+				})
+				require.Error(mt, err, "expected InsertOne to return an error")
+			})
+		}
 	})
 }
 
@@ -1202,7 +1362,8 @@ func TestClientStress(t *testing.T) {
 			maxPoolSizeOpt := mtest.NewOptions().ClientOptions(
 				options.Client().
 					SetPoolMonitor(tpm.PoolMonitor).
-					SetMaxPoolSize(maxPoolSize))
+					SetMaxPoolSize(maxPoolSize),
+			)
 			mt.RunOpts(fmt.Sprintf("maxPoolSize %d", maxPoolSize), maxPoolSizeOpt, func(mt *mtest.T) {
 				// Print the count of connection created, connection closed, and pool clear events
 				// collected during the test to help with debugging.
@@ -1259,5 +1420,147 @@ func TestClientStress(t *testing.T) {
 				assert.True(mt, len(errs) == 0, "expected no errors, but got %d (%v)", len(errs), errs)
 			})
 		}
+	})
+}
+
+func TestClient_BulkWrite_CollectionUUIDs(t *testing.T) {
+	type nsInfoEntry struct {
+		Ns   string       `bson:"ns"`
+		UUID *bson.Binary `bson:"collectionUUID"`
+	}
+
+	// createCollection creates the named collection and returns it with its
+	// UUID.
+	createCollection := func(mt *mtest.T, name string) (*mongo.Collection, *bson.Binary) {
+		mt.Helper()
+
+		coll := mt.CreateCollection(mtest.Collection{Name: name}, true)
+		specs, err := mt.DB.ListCollectionSpecifications(context.Background(), bson.D{{"name", name}})
+		require.NoError(mt, err, "ListCollectionSpecifications error: %v", err)
+		require.Len(mt, specs, 1, "expected exactly one collection named %q", name)
+		require.NotNil(mt, specs[0].UUID, "expected collection %q to have a UUID", name)
+		return coll, specs[0].UUID
+	}
+
+	insert := func(coll *mongo.Collection, id string) mongo.ClientBulkWrite {
+		return mongo.ClientBulkWrite{
+			Database:   coll.Database().Name(),
+			Collection: coll.Name(),
+			Model:      mongo.NewClientInsertOneModel().SetDocument(bson.D{{"_id", id}}),
+		}
+	}
+
+	newOpts := func(mt *mtest.T, uuids ...[]byte) *options.ClientBulkWriteOptionsBuilder {
+		mt.Helper()
+
+		opts := options.ClientBulkWrite()
+		err := xoptions.SetInternalClientBulkWriteOptions(opts, "collectionUUIDs", uuids)
+		require.NoError(mt, err, "SetInternalClientBulkWriteOptions error: %v", err)
+		return opts
+	}
+
+	// opTargets returns the nsInfo entry that each op of the test's single
+	// bulkWrite command points at, in op order. Resolving through the op's
+	// index, rather than reading nsInfo in order, makes the check about which
+	// entry each write was paired with.
+	opTargets := func(mt *mtest.T) []nsInfoEntry {
+		mt.Helper()
+
+		mt.FilterStartedEvents(func(evt *event.CommandStartedEvent) bool {
+			return evt.CommandName == "bulkWrite"
+		})
+		evts := mt.GetAllStartedEvents()
+		require.Len(mt, evts, 1, "expected %d bulkWrite events, got %d", 1, len(evts))
+
+		var cmd struct {
+			Ops    []struct{ Insert int32 } `bson:"ops"`
+			NsInfo []nsInfoEntry            `bson:"nsInfo"`
+		}
+		err := bson.Unmarshal(evts[0].Command, &cmd)
+		require.NoError(mt, err, "Unmarshal error: %v", err)
+
+		targets := make([]nsInfoEntry, 0, len(cmd.Ops))
+		for i, op := range cmd.Ops {
+			require.Less(mt, int(op.Insert), len(cmd.NsInfo), "op %d points past nsInfo: %d", i, op.Insert)
+			targets = append(targets, cmd.NsInfo[op.Insert])
+		}
+		return targets
+	}
+
+	// TODO(GODRIVER-4231): Run the collectionUUID tests on all 8.0+ topologies
+	// once SERVER-138544 is resolved.
+	//
+	// An 8.1+ mongos keeps only the first nsInfo entry's collectionUUID for
+	// each namespace and applies it to every op on that namespace, so the
+	// server never checks the later UUIDs.
+	mtOpts := mtest.NewOptions().ClientType(mtest.Pinned).RunOn(
+		mtest.RunOnBlock{
+			MinServerVersion: "8.0",
+			Topology:         []mtest.TopologyKind{mtest.Single, mtest.ReplicaSet},
+		},
+		mtest.RunOnBlock{
+			MinServerVersion: "8.0",
+			MaxServerVersion: "8.0.99",
+			Topology:         []mtest.TopologyKind{mtest.Sharded, mtest.LoadBalanced},
+		},
+	)
+	mt := mtest.New(t, noClientOpts)
+
+	mt.RunOpts("aligns each UUID with the write at the same index", mtOpts, func(mt *mtest.T) {
+		collA, uuidA := createCollection(mt, mt.Coll.Name())
+		collB, uuidB := createCollection(mt, mt.Coll.Name()+"_b")
+
+		// The nil in the middle catches an off-by-one shift, and the distinct
+		// UUIDs catch one UUID being applied to every write.
+		writes := []mongo.ClientBulkWrite{
+			insert(collA, "a-uuid"),
+			insert(collB, "b-none"),
+			insert(collB, "b-uuid"),
+		}
+		opts := newOpts(mt, uuidA.Data, nil, uuidB.Data)
+
+		// The server checks each UUID against the collection its write
+		// targets, so a misaligned UUID would surface as a write error.
+		res, err := mt.Client.BulkWrite(context.Background(), writes, opts)
+		require.NoError(mt, err, "BulkWrite error: %v", err)
+		assert.Equal(mt, int64(3), res.InsertedCount, "expected %d inserted, got %d", 3, res.InsertedCount)
+
+		nsA := mt.DB.Name() + "." + collA.Name()
+		nsB := mt.DB.Name() + "." + collB.Name()
+		want := []nsInfoEntry{{Ns: nsA, UUID: uuidA}, {Ns: nsB}, {Ns: nsB, UUID: uuidB}}
+		assert.Equal(mt, want, opTargets(mt), "unexpected nsInfo entry for each op")
+	})
+
+	mt.RunOpts("same namespace with different UUIDs in one call", mtOpts, func(mt *mtest.T) {
+		ctx := context.Background()
+
+		// Drop and recreate the collection so the same name has had two UUIDs.
+		coll, stale := createCollection(mt, mt.Coll.Name())
+		require.NoError(mt, coll.Drop(ctx), "Drop error")
+		coll, current := createCollection(mt, mt.Coll.Name())
+
+		// The stale write comes first and the bulk write is unordered, so the
+		// current write succeeding shows the server judged each nsInfo entry
+		// on its own rather than stopping at the first failure.
+		writes := []mongo.ClientBulkWrite{insert(coll, "stale"), insert(coll, "current")}
+		opts := newOpts(mt, stale.Data, current.Data).SetOrdered(false)
+		_, err := mt.Client.BulkWrite(ctx, writes, opts)
+
+		// The driver keeps the two UUIDs apart even though the namespace is
+		// the same.
+		ns := mt.DB.Name() + "." + coll.Name()
+		want := []nsInfoEntry{{Ns: ns, UUID: stale}, {Ns: ns, UUID: current}}
+		assert.Equal(mt, want, opTargets(mt), "unexpected nsInfo entry for each op")
+
+		// The server rejects only the stale write and reports the other as a
+		// partial success.
+		var exc mongo.ClientBulkWriteException
+		require.True(mt, errors.As(err, &exc), "expected a ClientBulkWriteException, got %T: %v", err, err)
+		require.Len(mt, exc.WriteErrors, 1, "expected %d write errors, got %v", 1, exc.WriteErrors)
+		assert.Equal(mt, 361, exc.WriteErrors[0].Code, "expected CollectionUUIDMismatch (361) at index 0, got %v",
+			exc.WriteErrors)
+		require.NotNil(mt, exc.PartialResult, "expected a partial result")
+		assert.Equal(mt, int64(1), exc.PartialResult.InsertedCount,
+			"expected %d inserted, got %d", 1, exc.PartialResult.InsertedCount)
 	})
 }

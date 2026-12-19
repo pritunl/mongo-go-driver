@@ -7,13 +7,20 @@
 package connstring_test
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/pritunl/mongo-go-driver/v2/internal/assert"
 	"github.com/pritunl/mongo-go-driver/v2/internal/require"
+	"github.com/pritunl/mongo-go-driver/v2/mongo/options"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/connstring"
+	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/dns"
 )
 
 func TestAppName(t *testing.T) {
@@ -110,7 +117,6 @@ func TestAuthSource(t *testing.T) {
 			}
 		})
 	}
-
 }
 
 func TestConnect(t *testing.T) {
@@ -620,6 +626,455 @@ func TestCompressionOptions(t *testing.T) {
 					assert.Equal(t, tc.zstdLevel, cs.ZstdLevel)
 				}
 			}
+		})
+	}
+}
+
+func TestDisableCertificateRevocationCheck(t *testing.T) {
+	t.Run("parsing", func(t *testing.T) {
+		tests := []struct {
+			s        string
+			expected bool
+			set      bool
+			err      bool
+		}{
+			{s: "tlsDisableCertificateRevocationCheck=true", expected: true, set: true},
+			{s: "tlsDisableCertificateRevocationCheck=false", expected: false, set: true},
+			{s: "tls=true", set: false},
+			{s: "tlsDisableCertificateRevocationCheck=yes", err: true},
+			{s: "tlsDisableCertificateRevocationCheck=", err: true},
+		}
+
+		for _, test := range tests {
+			s := fmt.Sprintf("mongodb://localhost/?%s", test.s)
+			t.Run(s, func(t *testing.T) {
+				cs, err := connstring.ParseAndValidate(s)
+				if test.err {
+					require.Error(t, err)
+					return
+				}
+				require.NoError(t, err)
+				assert.Equal(t, test.set, cs.SSLDisableCertificateRevocationCheckSet,
+					"expected SSLDisableCertificateRevocationCheckSet to be %v", test.set)
+				assert.Equal(t, test.expected, cs.SSLDisableCertificateRevocationCheck,
+					"expected SSLDisableCertificateRevocationCheck to be %v", test.expected)
+			})
+		}
+	})
+
+	// The OCSP support specification requires an error whenever tlsDisableCertificateRevocationCheck is present
+	// alongside tlsInsecure or tlsDisableOCSPEndpointCheck, regardless of the values they are set to.
+	t.Run("mutually exclusive options", func(t *testing.T) {
+		const (
+			insecureMsg = "sslInsecure/tlsInsecure cannot be used with tlsDisableCertificateRevocationCheck"
+			endpointMsg = "tlsDisableOCSPEndpointCheck cannot be used with tlsDisableCertificateRevocationCheck"
+		)
+
+		conflicts := map[string]string{
+			"tlsInsecure":                 insecureMsg,
+			"sslInsecure":                 insecureMsg,
+			"tlsDisableOCSPEndpointCheck": endpointMsg,
+		}
+		values := []string{"true", "false"}
+
+		for conflict, wantErr := range conflicts {
+			for _, v1 := range values {
+				for _, v2 := range values {
+					// Assert both key orderings produce an error.
+					for _, s := range []string{
+						fmt.Sprintf("%s=%s&tlsDisableCertificateRevocationCheck=%s", conflict, v1, v2),
+						fmt.Sprintf("tlsDisableCertificateRevocationCheck=%s&%s=%s", v2, conflict, v1),
+					} {
+						uri := fmt.Sprintf("mongodb://localhost/?%s", s)
+						t.Run(uri, func(t *testing.T) {
+							_, err := connstring.ParseAndValidate(uri)
+							require.EqualError(t, err, "error validating uri: "+wantErr)
+						})
+					}
+				}
+			}
+		}
+	})
+}
+
+// TestImplicitTLS pins which URI options enable TLS by their presence alone. The set is
+// documented on options.ClientOptions.ApplyURI. Keep the two in sync, and this is a
+// test about parsing, not validation.
+func TestImplicitTLS(t *testing.T) {
+	tests := []struct {
+		opts    string
+		wantSSL bool
+	}{
+		// Options that supply TLS material.
+		{opts: "tlsCAFile=/certs/ca.pem", wantSSL: true},
+		{opts: "sslCertificateAuthorityFile=/certs/ca.pem", wantSSL: true},
+		{opts: "tlsCertificateKeyFile=/certs/client.pem", wantSSL: true},
+		{opts: "sslClientCertificateKeyFile=/certs/client.pem", wantSSL: true},
+		{opts: "tlsCertificateFile=/certs/cert.pem", wantSSL: true},
+		{opts: "tlsPrivateKeyFile=/certs/key.pem", wantSSL: true},
+
+		// Options that only modify TLS behavior but still enable it.
+		{opts: "tlsDisableOCSPEndpointCheck=true", wantSSL: true},
+		{opts: "tlsDisableCertificateRevocationCheck=true", wantSSL: true},
+
+		// Enabling TLS does not depend on the value: false enables it just the same.
+		{opts: "tlsDisableOCSPEndpointCheck=false", wantSSL: true},
+		{opts: "tlsDisableCertificateRevocationCheck=false", wantSSL: true},
+
+		// Options that do not enable TLS on their own.
+		{opts: "tlsInsecure=true", wantSSL: false},
+		{opts: "sslInsecure=true", wantSSL: false},
+		{opts: "tlsCertificateKeyFilePassword=hunter2", wantSSL: false},
+		{opts: "sslClientCertificateKeyPassword=hunter2", wantSSL: false},
+
+		// Options are applied in the order they appear, so an explicit tls=false only sticks
+		// when it comes after the option that would enable TLS.
+		{opts: "tls=false&tlsCAFile=/certs/ca.pem", wantSSL: true},
+		{opts: "tlsCAFile=/certs/ca.pem&tls=false", wantSSL: false},
+	}
+
+	for _, test := range tests {
+		uri := fmt.Sprintf("mongodb://localhost/?%s", test.opts)
+		t.Run(uri, func(t *testing.T) {
+			cs, err := connstring.Parse(uri)
+			require.NoError(t, err, "Parse error: %v", err)
+			require.Equal(t, test.wantSSL, cs.SSL, "expected SSL to be %v", test.wantSSL)
+		})
+	}
+}
+
+// TestParseErrorsDoNotDiscloseURIContents verifies that a parse error names the
+// class of failure, and the faulty component or known option where there is
+// one, but never quotes the connection string, which may carry credentials.
+func TestParseErrorsDoNotDiscloseURIContents(t *testing.T) {
+	const (
+		secret     = "SENTINELpassword1234"
+		secretUser = "user:" + secret + "@"
+	)
+
+	tests := []struct {
+		name    string
+		uri     string
+		want    error
+		wantMsg string
+	}{
+		// Malformed connection string.
+		{
+			name:    "invalid scheme",
+			uri:     secret + "://" + secretUser + "localhost/",
+			want:    connstring.ErrInvalidConnString,
+			wantMsg: `error parsing uri: invalid connection string: scheme must be "mongodb" or "mongodb+srv"`,
+		},
+		{
+			name:    "unescaped @ sign in user info",
+			uri:     "mongodb://user:" + secret + "@x@localhost/",
+			want:    connstring.ErrInvalidConnString,
+			wantMsg: "error parsing uri: invalid connection string: unescaped @ sign in user info",
+		},
+		{
+			name:    "query without a slash",
+			uri:     "mongodb://" + secretUser + "localhost?maxPoolSize=1",
+			want:    connstring.ErrInvalidConnString,
+			wantMsg: "error parsing uri: invalid connection string: must have a / before the query ?",
+		},
+		{
+			name:    "no hosts",
+			uri:     "mongodb://" + secretUser + "/",
+			want:    connstring.ErrInvalidConnString,
+			wantMsg: "error parsing uri: invalid connection string: must have at least 1 host",
+		},
+
+		// Invalid username or password.
+		{
+			name:    "unescaped slash in username",
+			uri:     "mongodb://us/" + secret + ":pw@localhost/",
+			want:    connstring.ErrInvalidConnString,
+			wantMsg: "error parsing uri: invalid connection string: unescaped slash in username",
+		},
+		{
+			name:    "unescaped colon in password",
+			uri:     "mongodb://user:" + secret + ":x@localhost/",
+			want:    connstring.ErrInvalidConnString,
+			wantMsg: "error parsing uri: invalid connection string: unescaped colon in password",
+		},
+		{
+			name:    "unescaped slash in password",
+			uri:     "mongodb://user:" + secret + "/x@localhost/",
+			want:    connstring.ErrInvalidConnString,
+			wantMsg: "error parsing uri: invalid connection string: unescaped slash in password",
+		},
+		{
+			name:    "invalid percent-encoding in the username",
+			uri:     "mongodb://" + secret + "%zz:pw@localhost/",
+			want:    connstring.ErrInvalidPercentEncoding,
+			wantMsg: "error parsing uri: invalid percent-encoding in username",
+		},
+		{
+			name:    "invalid percent-encoding in the password",
+			uri:     "mongodb://user:" + secret + "%zz@localhost:27017/",
+			want:    connstring.ErrInvalidPercentEncoding,
+			wantMsg: "error parsing uri: invalid percent-encoding in password",
+		},
+
+		// Invalid host, port, or database name.
+		{
+			name:    "invalid percent-encoding in a host",
+			uri:     "mongodb://" + secret + "%zz/",
+			want:    connstring.ErrInvalidPercentEncoding,
+			wantMsg: "error parsing uri: invalid percent-encoding in host",
+		},
+		{
+			name:    "too many colons in a host",
+			uri:     "mongodb://" + secretUser + secret + ":a:b/",
+			want:    connstring.ErrInvalidConnString,
+			wantMsg: "error parsing uri: invalid connection string: invalid host: too many colons in address",
+		},
+		{
+			name:    "missing bracket in a host",
+			uri:     "mongodb://" + secretUser + "[::1/",
+			want:    connstring.ErrInvalidConnString,
+			wantMsg: "error parsing uri: invalid connection string: invalid host: missing ']' in address",
+		},
+		{
+			name:    "non-integer port",
+			uri:     "mongodb://localhost:" + secret + "/",
+			want:    connstring.ErrInvalidConnString,
+			wantMsg: "error parsing uri: invalid connection string: port must be an integer",
+		},
+		{
+			name:    "out-of-range port",
+			uri:     "mongodb://" + secretUser + "localhost:99999/",
+			want:    connstring.ErrInvalidConnString,
+			wantMsg: "error parsing uri: invalid connection string: port must be in the range [1, 65535]",
+		},
+		{
+			name:    "invalid percent-encoding in the database name",
+			uri:     "mongodb://localhost/" + secret + "%zz",
+			want:    connstring.ErrInvalidPercentEncoding,
+			wantMsg: "error parsing uri: invalid percent-encoding in database name",
+		},
+
+		// Invalid option keys.
+		{
+			name:    "option without a value",
+			uri:     "mongodb://localhost/?" + secret,
+			want:    connstring.ErrInvalidOption,
+			wantMsg: "error parsing uri: invalid option: must be a key=value pair",
+		},
+		{
+			name:    "empty option key",
+			uri:     "mongodb://localhost/?=" + secret,
+			want:    connstring.ErrInvalidOption,
+			wantMsg: "error parsing uri: invalid option: key must not be empty",
+		},
+		{
+			name:    "invalid percent-encoding in an option key",
+			uri:     "mongodb://localhost/?" + secret + "%zz=1",
+			want:    connstring.ErrInvalidOption,
+			wantMsg: "error parsing uri: invalid option: invalid percent-encoding in key",
+		},
+		{
+			name:    "invalid percent-encoding in an unknown option's value",
+			uri:     "mongodb://localhost/?" + secret + "=%zz",
+			want:    connstring.ErrInvalidOption,
+			wantMsg: "error parsing uri: invalid option: invalid percent-encoding in value",
+		},
+
+		// Invalid option values.
+		{
+			name:    "invalid option value",
+			uri:     "mongodb://localhost:27017/?maxPoolSize=" + secret,
+			want:    connstring.ErrInvalidOption,
+			wantMsg: `error parsing uri: invalid option "maxPoolSize": invalid value`,
+		},
+		{
+			name:    "option key is reported in its canonical spelling",
+			uri:     "mongodb://localhost:27017/?MAXPOOLSIZE=" + secret,
+			want:    connstring.ErrInvalidOption,
+			wantMsg: `error parsing uri: invalid option "maxPoolSize": invalid value`,
+		},
+		{
+			name:    "invalid percent-encoding in an option value",
+			uri:     "mongodb://localhost:27017/?maxPoolSize=%zz",
+			want:    connstring.ErrInvalidOption,
+			wantMsg: `error parsing uri: invalid option "maxPoolSize": invalid percent-encoding in value`,
+		},
+		{
+			name:    "connect conflicts with directConnection",
+			uri:     "mongodb://" + secretUser + "localhost/?directConnection=true&connect=automatic",
+			want:    connstring.ErrInvalidOption,
+			wantMsg: `error parsing uri: invalid option "connect": conflicts with "directConnection"`,
+		},
+		{
+			name:    "tls and ssl differ",
+			uri:     "mongodb://" + secretUser + "localhost/?tls=true&ssl=false",
+			want:    connstring.ErrInvalidOption,
+			wantMsg: `error parsing uri: invalid option "ssl": tls and ssl options, when both specified, must be equivalent`,
+		},
+		{
+			name:    "srvMaxHosts on a non-SRV URI",
+			uri:     "mongodb://" + secretUser + "localhost/?srvMaxHosts=1",
+			want:    connstring.ErrInvalidOption,
+			wantMsg: `error parsing uri: invalid option "srvMaxHosts": requires the "mongodb+srv" scheme`,
+		},
+		{
+			name:    "empty authSource",
+			uri:     "mongodb://" + secretUser + "localhost/?authSource=",
+			want:    connstring.ErrInvalidOption,
+			wantMsg: `error parsing uri: invalid option "authSource": must not be empty`,
+		},
+		{
+			name:    "authSource other than $external",
+			uri:     "mongodb://localhost/?authMechanism=MONGODB-X509&authSource=" + secret,
+			want:    connstring.ErrInvalidOption,
+			wantMsg: `error parsing uri: invalid option "authSource": must be "$external" for the specified auth mechanism`,
+		},
+		{
+			name:    "unsupported auth mechanism",
+			uri:     "mongodb://localhost/?authMechanism=" + secret,
+			want:    connstring.ErrInvalidOption,
+			wantMsg: `error parsing uri: invalid option "authMechanism": unsupported auth mechanism`,
+		},
+
+		// Invalid authMechanismProperties.
+		{
+			name:    "authMechanismProperties pair without a colon",
+			uri:     "mongodb://localhost/?authMechanism=MONGODB-OIDC&authMechanismProperties=" + secret,
+			want:    connstring.ErrInvalidOption,
+			wantMsg: `error parsing uri: invalid option "authMechanismProperties": each property must be a KEY:value pair`,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := connstring.Parse(test.uri)
+			require.ErrorIs(t, err, test.want)
+			require.EqualError(t, err, test.wantMsg)
+			require.NotContains(t, strings.ToLower(err.Error()), strings.ToLower(secret))
+		})
+	}
+}
+
+// TestValidateAuthPropertyErrors verifies that an unsupported
+// authMechanismProperties key is named only if the driver knows it.
+func TestValidateAuthPropertyErrors(t *testing.T) {
+	const secret = "SENTINELpassword1234"
+
+	tests := []struct {
+		name    string
+		uri     string
+		wantMsg string
+	}{
+		{
+			name:    "known property",
+			uri:     "mongodb://localhost/?authMechanism=MONGODB-AWS&authMechanismProperties=SERVICE_NAME:" + secret,
+			wantMsg: `error validating uri: invalid auth property "SERVICE_NAME" for MONGODB-AWS`,
+		},
+		{
+			name:    "unknown property",
+			uri:     "mongodb://user@localhost/?authMechanism=GSSAPI&authMechanismProperties=" + secret + ":x",
+			wantMsg: "error validating uri: invalid auth property for GSSAPI",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := connstring.ParseAndValidate(test.uri)
+			require.EqualError(t, err, test.wantMsg)
+		})
+	}
+}
+
+// TestCredentialDisclosureCorpus runs the DRIVERS-3623 credential disclosure
+// corpus against Parse and Validate.
+//
+// The corpus belongs to the connection string specification, but the change
+// that introduces it is not merged, so the pinned testdata/specifications
+// submodule does not carry it. Replace this test once the specification change
+// merges and the submodule pin moves, and delete the local copy so the two
+// cannot diverge.
+func TestCredentialDisclosureCorpus(t *testing.T) {
+	var (
+		sentinelPassword    = strings.ToLower("SENTINELpassword1234")
+		sentinelPasswordEnc = strings.ToLower("%53%45%4E%54%49%4E%45%4C%70%61%73%73%77%6F%72%64%31%32%33%34")
+	)
+	const corpusPath = "testdata/credential-disclosure.json"
+
+	content, err := os.ReadFile(corpusPath)
+	require.NoError(t, err)
+
+	var container struct {
+		Tests []struct {
+			Description string
+			URI         string
+		}
+	}
+	require.NoError(t, json.Unmarshal(content, &container))
+	require.NotEmpty(t, container.Tests, "the corpus must not be empty")
+
+	for _, testCase := range container.Tests {
+		for _, result := range []struct {
+			api string
+			err error
+		}{
+			{
+				api: "connstring.Parse",
+				err: func() error {
+					_, parseErr := connstring.Parse(testCase.URI)
+					return parseErr
+				}(),
+			},
+			{
+				api: "ClientOptions.Validate",
+				err: options.Client().ApplyURI(testCase.URI).Validate(),
+			},
+		} {
+			t.Run(fmt.Sprintf("%s %s", testCase.Description, result.api), func(t *testing.T) {
+				// Accepted URIs assert nothing further.
+				if result.err == nil {
+					return
+				}
+
+				message := strings.ToLower(result.err.Error())
+				require.NotContains(t, message, sentinelPassword,
+					"%s error for %q disclosed a credential", result.api, testCase.URI)
+				require.NotContains(t, message, sentinelPasswordEnc,
+					"%s error for %q disclosed a percent-encoded credential", result.api, testCase.URI)
+			})
+		}
+	}
+}
+
+func TestParseWithOptionsReportsHostValidatorFailure(t *testing.T) {
+	original := dns.DefaultResolver
+	dns.DefaultResolver = &dns.Resolver{
+		LookupSRV: func(_, _, _ string) (string, []*net.SRV, error) {
+			return "", []*net.SRV{{Target: "cluster.mongodb.com", Port: 27017}}, nil
+		},
+		LookupTXT: func(string) ([]string, error) { return nil, nil },
+	}
+	t.Cleanup(func() { dns.DefaultResolver = original })
+
+	errValidator := errors.New("validator failed")
+	cases := []struct {
+		name      string
+		validator func(string) (bool, error)
+		wantText  string
+	}{
+		{"error", func(string) (bool, error) { return false, errValidator }, "validator failed"},
+		{"panic", func(string) (bool, error) { panic("boom") }, "srvHostValidator panicked"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			_, err := connstring.ParseWithOptions("mongodb+srv://user:s3cret@blogs.mongodb.com",
+				connstring.ParseOptions{SRVHostValidator: c.validator})
+
+			require.ErrorIs(t, err, connstring.ErrInvalidConnString)
+			var validatorErr *dns.HostValidatorError
+			require.ErrorAs(t, err, &validatorErr)
+			require.ErrorContains(t, err, c.wantText)
+			// The URI carries a credential that the error must not reveal.
+			require.NotContains(t, err.Error(), "s3cret")
 		})
 	}
 }

@@ -11,10 +11,16 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pritunl/mongo-go-driver/v2/bson"
 	"github.com/pritunl/mongo-go-driver/v2/event"
+	"github.com/pritunl/mongo-go-driver/v2/internal/credutil"
+	internalHandshakeOp "github.com/pritunl/mongo-go-driver/v2/internal/handshake/operation"
 	"github.com/pritunl/mongo-go-driver/v2/internal/httputil"
 	"github.com/pritunl/mongo-go-driver/v2/internal/logger"
 	"github.com/pritunl/mongo-go-driver/v2/internal/mongoutil"
@@ -32,14 +38,18 @@ import (
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/description"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/mongocrypt"
 	mcopts "github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/mongocrypt/options"
-	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/operation"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/session"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/topology"
 )
 
 const (
-	defaultLocalThreshold = 15 * time.Millisecond
-	defaultMaxPoolSize    = 100
+	defaultLocalThreshold       = 15 * time.Millisecond
+	defaultMaxPoolSize          = 100
+	defaultAdaptiveRetries uint = 2
+
+	// driverInfoDelimiter separates the entries contributed by each wrapping
+	// library within a client metadata field.
+	driverInfoDelimiter = internalHandshakeOp.MetadataDelimiter
 )
 
 var (
@@ -56,24 +66,33 @@ var (
 // The Client type opens and closes connections automatically and maintains a pool of idle connections. For
 // connection pool configuration options, see documentation for the ClientOptions type in the mongo/options package.
 type Client struct {
-	id             uuid.UUID
-	deployment     driver.Deployment
-	localThreshold time.Duration
-	retryWrites    bool
-	retryReads     bool
-	clock          *session.ClusterClock
-	readPreference *readpref.ReadPref
-	readConcern    *readconcern.ReadConcern
-	writeConcern   *writeconcern.WriteConcern
-	bsonOpts       *options.BSONOptions
-	registry       *bson.Registry
-	monitor        *event.CommandMonitor
-	serverAPI      *driver.ServerAPIOptions
-	serverMonitor  *event.ServerMonitor
-	sessionPool    *session.Pool
-	timeout        *time.Duration
-	httpClient     *http.Client
-	logger         *logger.Logger
+	id                        uuid.UUID
+	deployment                driver.Deployment
+	localThreshold            time.Duration
+	retryWrites               bool
+	retryReads                bool
+	maxAdaptiveRetries        *uint
+	enableOverloadRetargeting bool
+	clock                     *session.ClusterClock
+	readPreference            *readpref.ReadPref
+	readConcern               *readconcern.ReadConcern
+	writeConcern              *writeconcern.WriteConcern
+	bsonOpts                  *options.BSONOptions
+	registry                  *bson.Registry
+	monitor                   *event.CommandMonitor
+	serverAPI                 *driver.ServerAPIOptions
+	serverMonitor             *event.ServerMonitor
+	sessionPool               *session.Pool
+	timeout                   *time.Duration
+	httpClient                *http.Client
+	logger                    *logger.Logger
+	currentDriverInfo         *atomic.Pointer[options.DriverInfo]
+
+	// driverInfoEntries holds one entry per wrapping library, in the order they
+	// were appended. Entries are joined positionally when building the
+	// handshake, so the list is kept rather than a running concatenation.
+	driverInfoMu      sync.Mutex
+	driverInfoEntries []options.DriverInfo
 
 	// in-use encryption fields
 	isAutoEncryptionSet bool
@@ -87,27 +106,19 @@ type Client struct {
 	authenticator       driver.Authenticator
 }
 
-// Connect creates a new Client and then initializes it using the Connect method.
+// Connect creates a new Client with the given configuration options.
 //
-// When creating an options.ClientOptions, the order the methods are called matters. Later Set*
-// methods will overwrite the values from previous Set* method invocations. This includes the
-// ApplyURI method. This allows callers to determine the order of precedence for option
-// application. For instance, if ApplyURI is called before SetAuth, the Credential from
-// SetAuth will overwrite the values from the connection string. If ApplyURI is called
+// Connect returns an error if the configuration options are invalid, but does
+// not validate that the MongoDB deployment is reachable. To verify that the
+// deployment is reachable, call [Client.Ping].
+//
+// When creating an [options.ClientOptions], the order the methods are called
+// matters. Later option setter calls overwrite the values from previous option
+// setter calls, including the ApplyURI method. This allows callers to
+// determine the order of precedence for setting options. For instance, if
+// ApplyURI is called before SetAuth, the Credential from SetAuth will
+// overwrite the values from the connection string. If ApplyURI is called
 // after SetAuth, then its values will overwrite those from SetAuth.
-//
-// The opts parameter is processed using options.MergeClientOptions, which will overwrite entire
-// option fields of previous options, there is no partial overwriting. For example, if Username is
-// set in the Auth field for the first option, and Password is set for the second but with no
-// Username, after the merge the Username field will be empty.
-//
-// The NewClient function does not do any I/O and returns an error if the given options are invalid.
-// The Client.Connect method starts background goroutines to monitor the state of the deployment and does not do
-// any I/O in the main goroutine to prevent the main goroutine from blocking. Therefore, it will not error if the
-// deployment is down.
-//
-// The Client.Ping method can be used to verify that the deployment is successfully connected and the
-// Client was correctly configured.
 func Connect(opts ...*options.ClientOptions) (*Client, error) {
 	c, err := newClient(opts...)
 	if err != nil {
@@ -140,7 +151,11 @@ func newClient(opts ...*options.ClientOptions) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	client := &Client{id: id}
+
+	client := &Client{
+		id:                id,
+		currentDriverInfo: &atomic.Pointer[options.DriverInfo]{},
+	}
 
 	// ClusterClock
 	client.clock = new(session.ClusterClock)
@@ -186,6 +201,9 @@ func newClient(opts ...*options.ClientOptions) (*Client, error) {
 	if clientOpts.RetryReads != nil {
 		client.retryReads = *clientOpts.RetryReads
 	}
+	client.maxAdaptiveRetries = clientOpts.MaxAdaptiveRetries
+	client.enableOverloadRetargeting = clientOpts.EnableOverloadRetargeting != nil &&
+		*clientOpts.EnableOverloadRetargeting
 	// Timeout
 	client.timeout = clientOpts.Timeout
 	client.httpClient = clientOpts.HTTPClient
@@ -225,7 +243,16 @@ func newClient(opts ...*options.ClientOptions) (*Client, error) {
 		}
 	}
 
-	cfg, err := topology.NewConfigFromOptionsWithAuthenticator(clientOpts, client.clock, client.authenticator)
+	if clientOpts.DriverInfo != nil {
+		client.AppendDriverInfo(*clientOpts.DriverInfo)
+	}
+
+	cfg, err := topology.NewAuthenticatorConfig(
+		client.authenticator,
+		topology.WithAuthConfigClock(client.clock),
+		topology.WithAuthConfigClientOptions(clientOpts),
+		topology.WithAuthConfigDriverInfo(client.currentDriverInfo),
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -300,6 +327,105 @@ func (c *Client) connect() error {
 	}
 	c.sessionPool = session.NewPool(updateChan)
 	return nil
+}
+
+// AppendDriverInfo behaves exactly like [Client.AppendDriverInfoErr], but
+// discards invalid input without returning an error.
+//
+// Deprecated: Use [Client.AppendDriverInfoErr] instead, which reports when the
+// input is discarded.
+func (c *Client) AppendDriverInfo(info options.DriverInfo) {
+	_ = c.AppendDriverInfoErr(info)
+}
+
+// AppendDriverInfoErr appends the provided [options.DriverInfo] to the metadata
+// (e.g. name, version, platform) that will be sent to the server in handshake
+// requests when establishing new connections.
+//
+// Entries in name and version correspond by index: a library that reports no
+// value contributes an empty entry, so a missing value never shifts the values
+// that follow it.
+//
+// Repeated calls to AppendDriverInfoErr with an equivalent DriverInfo are a
+// no-op. Equivalence is over the whole DriverInfo: two libraries that report
+// the same version are distinct entries and both are appended.
+//
+// No field may contain the "|" metadata delimiter. A DriverInfo that contains
+// one is ignored in its entirety, because appending it would corrupt the
+// index correspondence of every entry in the list. AppendDriverInfoErr returns
+// an error in that case.
+//
+// Client metadata is limited to 512 bytes. If it exceeds the limit,
+// lower-priority fields such as platform are omitted, and if it still does not
+// fit, the metadata is not sent.
+func (c *Client) AppendDriverInfoErr(info options.DriverInfo) error {
+	for _, field := range []struct {
+		name  string
+		value string
+	}{
+		{"name", info.Name},
+		{"version", info.Version},
+		{"platform", info.Platform},
+	} {
+		if strings.Contains(field.value, driverInfoDelimiter) {
+			return fmt.Errorf("driver info %s %q must not contain %q",
+				field.name, field.value, driverInfoDelimiter)
+		}
+	}
+
+	c.appendDriverInfo(info)
+
+	return nil
+}
+
+// appendDriverInfo appends info to the accumulated client metadata. The caller
+// is responsible for validating info.
+func (c *Client) appendDriverInfo(info options.DriverInfo) {
+	c.driverInfoMu.Lock()
+	defer c.driverInfoMu.Unlock()
+
+	// Deduplicate on the whole DriverInfo. Comparing fields in isolation would
+	// collapse distinct libraries that happen to share a value, which breaks
+	// the index correspondence between the fields.
+	if slices.Contains(c.driverInfoEntries, info) {
+		return
+	}
+
+	c.driverInfoEntries = append(c.driverInfoEntries, info)
+
+	// Copy-on-write so that the info stored in the client is immutable.
+	c.currentDriverInfo.Store(combineDriverInfo(c.driverInfoEntries))
+}
+
+// combineDriverInfo combines infos, in order, into the single DriverInfo sent
+// in handshake metadata.
+func combineDriverInfo(infos []options.DriverInfo) *options.DriverInfo {
+	// Name and version are positional: every entry contributes a slot, so a
+	// library that reports no value contributes an empty one and the two fields
+	// stay aligned by index.
+	names := make([]string, 0, len(infos))
+	versions := make([]string, 0, len(infos))
+
+	// DRIVERS-3251 requires positional alignment for driver.name and
+	// driver.version only. Platform is not positional: a value is appended only
+	// when it is non-empty, so it does not correspond to name and version by
+	// index.
+	var platforms []string
+
+	for _, info := range infos {
+		names = append(names, info.Name)
+		versions = append(versions, info.Version)
+
+		if info.Platform != "" {
+			platforms = append(platforms, info.Platform)
+		}
+	}
+
+	return &options.DriverInfo{
+		Name:     strings.Join(names, driverInfoDelimiter),
+		Version:  strings.Join(versions, driverInfoDelimiter),
+		Platform: strings.Join(platforms, driverInfoDelimiter),
+	}
 }
 
 // Disconnect closes sockets to the topology referenced by this Client. It will
@@ -429,8 +555,13 @@ func (c *Client) StartSession(opts ...options.Lister[options.SessionOptions]) (*
 			coreOpts.DefaultReadPreference = rp
 		}
 	}
+
 	if sessArgs.Snapshot != nil {
 		coreOpts.Snapshot = sessArgs.Snapshot
+	}
+
+	if sessArgs.SnapshotTime != nil {
+		coreOpts.SnapshotTime = sessArgs.SnapshotTime
 	}
 
 	sess, err := session.NewClientSession(c.sessionPool, c.id, coreOpts)
@@ -447,9 +578,17 @@ func (c *Client) StartSession(opts ...options.Lister[options.SessionOptions]) (*
 
 func (c *Client) endSessions(ctx context.Context) {
 	sessionIDs := c.sessionPool.IDSlice()
-	op := operation.NewEndSessions(nil).ClusterClock(c.clock).Deployment(c.deployment).
-		ServerSelector(&serverselector.ReadPref{ReadPref: readpref.PrimaryPreferred()}).
-		CommandMonitor(c.monitor).Database("admin").Crypt(c.cryptFLE).ServerAPI(c.serverAPI)
+	op := endSessionsOp{
+		clock:                     c.clock,
+		deployment:                c.deployment,
+		selector:                  &serverselector.ReadPref{ReadPref: readpref.PrimaryPreferred()},
+		monitor:                   c.monitor,
+		database:                  "admin",
+		crypt:                     c.cryptFLE,
+		serverAPI:                 c.serverAPI,
+		maxAdaptiveRetries:        c.effectiveAdaptiveRetries(true),
+		enableOverloadRetargeting: c.enableOverloadRetargeting,
+	}
 
 	totalNumIDs := len(sessionIDs)
 	var currentBatch []bsoncore.Document
@@ -461,7 +600,8 @@ func (c *Client) endSessions(ctx context.Context) {
 			// Ignore all errors when ending sessions.
 			_, marshalVal, err := bson.MarshalValue(currentBatch)
 			if err == nil {
-				_ = op.SessionIDs(marshalVal).Execute(ctx)
+				op.sessionIDs = marshalVal
+				_ = op.execute(ctx)
 			}
 
 			currentBatch = currentBatch[:0]
@@ -587,7 +727,8 @@ func (c *Client) newMongoCrypt(opts *options.AutoEncryptionOptions) (*mongocrypt
 		str, ok := val.(string)
 		if !ok {
 			return nil, fmt.Errorf(
-				`expected AutoEncryption extra option "cryptSharedLibPath" to be a string, but is a %T`, val)
+				`expected AutoEncryption extra option "cryptSharedLibPath" to be a string, but is a %T`, val,
+			)
 		}
 		cryptSharedLibPath = str
 	}
@@ -603,15 +744,20 @@ func (c *Client) newMongoCrypt(opts *options.AutoEncryptionOptions) (*mongocrypt
 	bypassAutoEncryption := opts.BypassAutoEncryption != nil && *opts.BypassAutoEncryption
 	bypassQueryAnalysis := opts.BypassQueryAnalysis != nil && *opts.BypassQueryAnalysis
 
-	mc, err := mongocrypt.NewMongoCrypt(mcopts.MongoCrypt().
-		SetKmsProviders(kmsProviders).
-		SetLocalSchemaMap(cryptSchemaMap).
-		SetBypassQueryAnalysis(bypassQueryAnalysis).
-		SetEncryptedFieldsMap(cryptEncryptedFieldsMap).
-		SetCryptSharedLibDisabled(cryptSharedLibDisabled || bypassAutoEncryption).
-		SetCryptSharedLibOverridePath(cryptSharedLibPath).
-		SetHTTPClient(opts.HTTPClient).
-		SetKeyExpiration(opts.KeyExpiration))
+	cryptOpts := &mcopts.MongoCryptOptions{
+		KmsProviders:               kmsProviders,
+		LocalSchemaMap:             cryptSchemaMap,
+		BypassQueryAnalysis:        bypassQueryAnalysis,
+		EncryptedFieldsMap:         cryptEncryptedFieldsMap,
+		CryptSharedLibDisabled:     cryptSharedLibDisabled || bypassAutoEncryption,
+		CryptSharedLibOverridePath: cryptSharedLibPath,
+		HTTPClient:                 opts.HTTPClient,
+		KeyExpiration:              opts.KeyExpiration,
+	}
+	if opts.AWSCredentialsProvider != nil {
+		cryptOpts.AWSCredentialsProvider = credutil.AWSOptionsProvider{Provider: opts.AWSCredentialsProvider}
+	}
+	mc, err := mongocrypt.NewMongoCrypt(cryptOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -621,7 +767,8 @@ func (c *Client) newMongoCrypt(opts *options.AutoEncryptionOptions) (*mongocrypt
 		b, ok := val.(bool)
 		if !ok {
 			return nil, fmt.Errorf(
-				`expected AutoEncryption extra option "cryptSharedLibRequired" to be a bool, but is a %T`, val)
+				`expected AutoEncryption extra option "cryptSharedLibRequired" to be a bool, but is a %T`, val,
+			)
 		}
 		cryptSharedLibRequired = b
 	}
@@ -631,7 +778,8 @@ func (c *Client) newMongoCrypt(opts *options.AutoEncryptionOptions) (*mongocrypt
 	// return an error indicating that we couldn't load the crypt_shared library.
 	if cryptSharedLibRequired && mc.CryptSharedLibVersionString() == "" {
 		return nil, errors.New(
-			`AutoEncryption extra option "cryptSharedLibRequired" is true, but we failed to load the crypt_shared library`)
+			`AutoEncryption extra option "cryptSharedLibRequired" is true, but we failed to load the crypt_shared library`,
+		)
 	}
 
 	return mc, nil
@@ -707,6 +855,13 @@ func (c *Client) ListDatabases(ctx context.Context, filter any, opts ...options.
 		return ListDatabasesResult{}, err
 	}
 
+	retry := driver.RetryNone
+	if c.retryReads {
+		retry = driver.RetryOncePerCommand
+	}
+
+	maxAdaptiveRetries := c.effectiveAdaptiveRetries(c.retryReads)
+
 	var selector description.ServerSelector
 
 	selector = &serverselector.Composite{
@@ -722,30 +877,37 @@ func (c *Client) ListDatabases(ctx context.Context, filter any, opts ...options.
 	if err != nil {
 		return ListDatabasesResult{}, err
 	}
-	op := operation.NewListDatabases(filterDoc).
-		Session(sess).ReadPreference(c.readPreference).CommandMonitor(c.monitor).
-		ServerSelector(selector).ClusterClock(c.clock).Database("admin").Deployment(c.deployment).Crypt(c.cryptFLE).
-		ServerAPI(c.serverAPI).Timeout(c.timeout).Authenticator(c.authenticator)
+	op := listDatabasesOp{
+		filter:                    filterDoc,
+		session:                   sess,
+		readPreference:            c.readPreference,
+		monitor:                   c.monitor,
+		retry:                     &retry,
+		maxAdaptiveRetries:        maxAdaptiveRetries,
+		enableOverloadRetargeting: c.enableOverloadRetargeting,
+		selector:                  selector,
+		clock:                     c.clock,
+		database:                  "admin",
+		deployment:                c.deployment,
+		crypt:                     c.cryptFLE,
+		serverAPI:                 c.serverAPI,
+		timeout:                   c.timeout,
+		authenticator:             c.authenticator,
+	}
 
 	if lda.NameOnly != nil {
-		op = op.NameOnly(*lda.NameOnly)
+		op.nameOnly = lda.NameOnly
 	}
 	if lda.AuthorizedDatabases != nil {
-		op = op.AuthorizedDatabases(*lda.AuthorizedDatabases)
+		op.authorizedDatabases = lda.AuthorizedDatabases
 	}
 
-	retry := driver.RetryNone
-	if c.retryReads {
-		retry = driver.RetryOncePerCommand
-	}
-	op.Retry(retry)
-
-	err = op.Execute(ctx)
+	err = op.execute(ctx)
 	if err != nil {
 		return ListDatabasesResult{}, wrapErrors(err)
 	}
 
-	return newListDatabasesResultFromOperation(op.Result()), nil
+	return newListDatabasesResultFromOperation(op.result()), nil
 }
 
 // ListDatabaseNames executes a listDatabases command and returns a slice containing the names of all of the databases
@@ -843,7 +1005,8 @@ func (c *Client) UseSessionWithOptions(
 // The opts parameter can be used to specify options for change stream creation (see the options.ChangeStreamOptions
 // documentation).
 func (c *Client) Watch(ctx context.Context, pipeline any,
-	opts ...options.Lister[options.ChangeStreamOptions]) (*ChangeStream, error) {
+	opts ...options.Lister[options.ChangeStreamOptions],
+) (*ChangeStream, error) {
 	csConfig := changeStreamConfig{
 		readConcern:    c.readConcern,
 		readPreference: c.readPreference,
@@ -866,24 +1029,64 @@ func (c *Client) NumberSessionsInProgress() int {
 	return int(c.sessionPool.CheckedOut())
 }
 
-func (c *Client) createBaseCursorOptions() driver.CursorOptions {
+func (c *Client) createBaseCursorOptions(retryOverload bool) driver.CursorOptions {
 	return driver.CursorOptions{
-		CommandMonitor: c.monitor,
-		Crypt:          c.cryptFLE,
-		ServerAPI:      c.serverAPI,
+		CommandMonitor:            c.monitor,
+		Crypt:                     c.cryptFLE,
+		ServerAPI:                 c.serverAPI,
+		Authenticator:             c.authenticator,
+		MaxAdaptiveRetries:        c.effectiveAdaptiveRetries(retryOverload),
+		EnableOverloadRetargeting: c.enableOverloadRetargeting,
 	}
 }
 
-// ClientBulkWrite is a struct that can be used in a client-level BulkWrite operation.
-type ClientBulkWrite struct {
-	Database   string
-	Collection string
-	Model      ClientWriteModel
+func (c *Client) effectiveAdaptiveRetries(retryOverload bool) uint {
+	if !retryOverload {
+		return 0
+	}
+	if c.maxAdaptiveRetries != nil {
+		return *c.maxAdaptiveRetries
+	}
+	return defaultAdaptiveRetries
 }
 
-// BulkWrite performs a client-level bulk write operation.
+// ClientBulkWrite is a single write operation for [Client.BulkWrite]. It pairs a
+// single write operation with the database and collection it targets.
+type ClientBulkWrite struct {
+	// Database is the name of the database to write to. It cannot contain any
+	// periods ('.').
+	Database string
+
+	// Collection is the name of the collection to write to.
+	Collection string
+
+	// Model is the write operation to perform. It cannot be nil. See the
+	// ClientWriteModel documentation for a list of valid model types.
+	Model ClientWriteModel
+}
+
+// BulkWrite performs a client-level bulk write operation, which can write to
+// multiple collections and databases in a single operation. It requires MongoDB
+// 8.0 or greater.
+//
+// The writes parameter is the slice of operations to be executed in this bulk
+// write. It cannot be nil or empty and all of the models must be non-nil. Each
+// element specifies its own target database and collection, so a single call
+// can write to any combination of databases and collections. See the
+// [ClientWriteModel] documentation for a list of valid model types and examples
+// of how to build them.
+//
+// BulkWrite returns an error if any write specifies a database name containing
+// a period ('.').
+//
+// This method does not currently support automatic encryption. Calling it on a
+// Client configured with automatic encryption returns an error.
+//
+// For more details, see
+// https://www.mongodb.com/docs/manual/core/bulk-write-operations/
 func (c *Client) BulkWrite(ctx context.Context, writes []ClientBulkWrite,
-	opts ...options.Lister[options.ClientBulkWriteOptions]) (*ClientBulkWriteResult, error) {
+	opts ...options.Lister[options.ClientBulkWriteOptions],
+) (*ClientBulkWriteResult, error) {
 	// TODO(GODRIVER-3403): Remove after support for QE with Client.bulkWrite.
 	if c.isAutoEncryptionSet {
 		return nil, errors.New("bulkWrite does not currently support automatic encryption")
@@ -892,9 +1095,39 @@ func (c *Client) BulkWrite(ctx context.Context, writes []ClientBulkWrite,
 	if len(writes) == 0 {
 		return nil, fmt.Errorf("invalid writes: %w", ErrEmptySlice)
 	}
+
+	// Validate the namespace components before they are joined into a single
+	// namespace string below. A period in the database name would silently
+	// retarget the write to another database because the server splits the
+	// namespace on its first period.
+	for i, w := range writes {
+		if strings.ContainsRune(w.Database, '.') {
+			return nil, fmt.Errorf(
+				"invalid database name %q in write %d: database names cannot contain '.'",
+				w.Database,
+				i,
+			)
+		}
+	}
+
 	bwo, err := mongoutil.NewOptions(opts...)
 	if err != nil {
 		return nil, err
+	}
+
+	// collectionUUIDs is positionally aligned with writes, so a slice of any
+	// other length cannot be zipped onto them. Return an error if the UUID and
+	// writes slice lengths are different.
+	var collectionUUIDs [][]byte
+	if uuids, ok := optionsutil.Value(bwo.Internal, "collectionUUIDs").([][]byte); ok {
+		if len(uuids) != len(writes) {
+			return nil, fmt.Errorf(
+				"invalid collectionUUIDs: got %d UUIDs for %d writes",
+				len(uuids),
+				len(writes),
+			)
+		}
+		collectionUUIDs = uuids
 	}
 
 	if ctx == nil {
@@ -931,6 +1164,8 @@ func (c *Client) BulkWrite(ctx context.Context, writes []ClientBulkWrite,
 		sess = nil
 	}
 
+	maxAdaptiveRetries := c.effectiveAdaptiveRetries(c.retryWrites)
+
 	writeSelector := &serverselector.Composite{
 		Selectors: []description.ServerSelector{
 			&serverselector.Write{},
@@ -945,6 +1180,9 @@ func (c *Client) BulkWrite(ctx context.Context, writes []ClientBulkWrite,
 			namespace: fmt.Sprintf("%s.%s", w.Database, w.Collection),
 			model:     w.Model,
 		}
+		if len(collectionUUIDs) > 0 {
+			writePairs[i].collectionUUID = collectionUUIDs[i]
+		}
 	}
 
 	op := clientBulkWrite{
@@ -957,11 +1195,15 @@ func (c *Client) BulkWrite(ctx context.Context, writes []ClientBulkWrite,
 		client:                   c,
 		selector:                 selector,
 		writeConcern:             wc,
+
+		maxAdaptiveRetries:        maxAdaptiveRetries,
+		enableOverloadRetargeting: c.enableOverloadRetargeting,
 	}
-	if rawDataOpt := optionsutil.Value(bwo.Internal, "rawData"); rawDataOpt != nil {
-		if rawData, ok := rawDataOpt.(bool); ok {
-			op.rawData = &rawData
-		}
+	if rawData, ok := optionsutil.Value(bwo.Internal, "rawData").(bool); ok {
+		op.rawData = &rawData
+	}
+	if additionalCmd, ok := optionsutil.Value(bwo.Internal, "addCommandFields").(bson.D); ok {
+		op.additionalCmd = additionalCmd
 	}
 	if bwo.VerboseResults == nil || !(*bwo.VerboseResults) {
 		op.errorsOnly = true

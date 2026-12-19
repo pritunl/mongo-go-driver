@@ -9,6 +9,7 @@ package drivertest
 import (
 	"context"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/pritunl/mongo-go-driver/v2/bson"
@@ -56,8 +57,10 @@ type connection struct {
 	responses []bson.D // responses to send when ReadWireMessage is called
 }
 
-var _ mnet.ReadWriteCloser = &connection{}
-var _ mnet.Describer = &connection{}
+var (
+	_ mnet.ReadWriteCloser = &connection{}
+	_ mnet.Describer       = &connection{}
+)
 
 // Write is a no-op.
 func (c *connection) Write(context.Context, []byte) error {
@@ -130,13 +133,17 @@ func (*connection) Stale() bool {
 type MockDeployment struct {
 	conn    *connection
 	updates chan description.Topology
+
+	disconnectOnce sync.Once
 }
 
-var _ driver.Deployment = &MockDeployment{}
-var _ driver.Server = &MockDeployment{}
-var _ driver.Connector = &MockDeployment{}
-var _ driver.Disconnector = &MockDeployment{}
-var _ driver.Subscriber = &MockDeployment{}
+var (
+	_ driver.Deployment   = &MockDeployment{}
+	_ driver.Server       = &MockDeployment{}
+	_ driver.Connector    = &MockDeployment{}
+	_ driver.Disconnector = &MockDeployment{}
+	_ driver.Subscriber   = &MockDeployment{}
+)
 
 // SelectServer implements the Deployment interface. This method does not use the
 // description.SelectedServer provided and instead returns itself. The Connections returned from the
@@ -171,9 +178,14 @@ func (md *MockDeployment) Connect() error {
 	return nil
 }
 
-// Disconnect is a no-op method which implements the driver.Disconnector interface {
+// Disconnect closes the subscription channel and implements the driver.Disconnector interface.
 func (md *MockDeployment) Disconnect(context.Context) error {
-	close(md.updates)
+	md.disconnectOnce.Do(func() {
+		if md.updates != nil {
+			close(md.updates)
+		}
+	})
+
 	return nil
 }
 

@@ -5,7 +5,6 @@
 // a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
 
 //go:build cse
-// +build cse
 
 package integration
 
@@ -18,6 +17,7 @@ import (
 	"github.com/pritunl/mongo-go-driver/v2/internal/assert"
 	"github.com/pritunl/mongo-go-driver/v2/internal/integration/mtest"
 	"github.com/pritunl/mongo-go-driver/v2/internal/integtest"
+	"github.com/pritunl/mongo-go-driver/v2/internal/require"
 	"github.com/pritunl/mongo-go-driver/v2/mongo"
 	"github.com/pritunl/mongo-go-driver/v2/mongo/options"
 	"github.com/pritunl/mongo-go-driver/v2/x/bsonx/bsoncore"
@@ -334,8 +334,8 @@ func (c *customCrypt) BypassAutoEncryption() bool {
 // RewrapDataKey attempts to rewrap the document data keys matching the filter, preparing the re-wrapped documents to
 // be returned as a slice of bsoncore.Document.
 func (c *customCrypt) RewrapDataKey(_ context.Context, _ []byte,
-	_ *mcopts.RewrapManyDataKeyOptions) ([]bsoncore.Document, error) {
-
+	_ *mcopts.RewrapManyDataKeyOptions,
+) ([]bsoncore.Document, error) {
 	c.numRewrapDataKeyCalls++
 	return nil, nil
 }
@@ -442,17 +442,19 @@ func TestFLE2CreateCollection(t *testing.T) {
 			assert.Nil(mt, err, "error in Drop: %v", err)
 			err = mt.DB.Collection("enxcol_.encryptedCollection.ecoc").Drop(context.Background())
 			assert.Nil(mt, err, "error in Drop: %v", err)
-			err := mt.DB.Collection("coll").Drop(context.Background())
+			err := mt.DB.Collection("encryptedCollection").Drop(context.Background())
 			assert.Nil(mt, err, "error in Drop: %v", err)
 		}
 
-		mt.DB.CreateCollection(context.Background(), "coll", options.CreateCollection().SetEncryptedFields(efBSON))
+		err = mt.DB.CreateCollection(context.Background(), "encryptedCollection",
+			options.CreateCollection().SetEncryptedFields(efBSON))
+		require.Nil(mt, err, "error in CreateCollection: %v", err)
 
 		// Check expected collections and index exist.
 		{
-			got, err := mt.DB.ListCollectionNames(context.Background(), bson.D{{"name", "coll"}})
+			got, err := mt.DB.ListCollectionNames(context.Background(), bson.D{{"name", "encryptedCollection"}})
 			assert.Nil(mt, err, "error in ListCollectionNames")
-			assert.Equal(mt, got, []string{"coll"}, "expected ['coll'], got: %v", got)
+			assert.Equal(mt, got, []string{"encryptedCollection"}, "expected ['encryptedCollection'], got: %v", got)
 
 			got, err = mt.DB.ListCollectionNames(context.Background(), bson.D{{"name", "enxcol_.encryptedCollection.esc"}})
 			assert.Nil(mt, err, "error in ListCollectionNames")
@@ -462,9 +464,9 @@ func TestFLE2CreateCollection(t *testing.T) {
 			assert.Nil(mt, err, "error in ListCollectionNames")
 			assert.Equal(mt, got, []string{"enxcol_.encryptedCollection.ecoc"}, "expected ['encryptedCollection.ecoc'], got: %v", got)
 
-			indexSpecs, err := mt.DB.Collection("coll").Indexes().ListSpecifications(context.Background())
+			indexSpecs, err := mt.DB.Collection("encryptedCollection").Indexes().ListSpecifications(context.Background())
 			assert.Nil(mt, err, "error in Indexes().ListSpecifications: %v", err)
-			assert.Equal(mt, len(indexSpecs), 2, "expected two indexes on 'coll', got: %v", indexSpecs)
+			assert.Equal(mt, len(indexSpecs), 2, "expected two indexes on 'encryptedCollection', got: %v", indexSpecs)
 			assert.Equal(mt, indexSpecs[1].Name, "__safeContent___1", "expected second index to be '__safeContent___1', got %v", indexSpecs[1].Name)
 		}
 	})

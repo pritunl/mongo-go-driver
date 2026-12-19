@@ -666,6 +666,11 @@ func TestIsTimeout(t *testing.T) {
 			result: true,
 		},
 		{
+			name:   "timeout error",
+			err:    timeoutError{},
+			result: true,
+		},
+		{
 			name:   "other error",
 			err:    errors.New("foo"),
 			result: false,
@@ -675,6 +680,58 @@ func TestIsTimeout(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			res := IsTimeout(tc.err)
 			assert.Equal(t, res, tc.result, "expected IsTimeout %v, got %v", tc.result, res)
+		})
+	}
+}
+
+func TestTimeoutError(t *testing.T) {
+	tests := []struct {
+		name   string
+		err    timeoutError
+		errMsg string
+		labels []string
+	}{
+		{
+			name: "TimeoutError without wrapped error",
+			err: timeoutError{
+				Wrapped: nil,
+			},
+			errMsg: "operation timed out",
+			labels: []string{},
+		},
+		{
+			name: "TimeoutError with wrapped LabeledError",
+			err: timeoutError{
+				Wrapped: CommandError{
+					Code:    100,
+					Message: "",
+					Labels:  []string{"other"},
+					Name:    "blah",
+					Wrapped: context.DeadlineExceeded,
+					Raw:     nil,
+				},
+			},
+			errMsg: "operation timed out: (blah): context deadline exceeded",
+			labels: []string{"other"},
+		},
+		{
+			name: "TimeoutError with wrapped non-LabeledError",
+			err: timeoutError{
+				Wrapped: context.DeadlineExceeded,
+			},
+			errMsg: "operation timed out: context deadline exceeded",
+			labels: []string{},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.True(t, IsTimeout(tc.err), "expected a timeout error")
+			assert.Equal(t, tc.err.Error(), tc.errMsg, "expected error message %q, got %q", tc.errMsg, tc.err.Error())
+			var lerr LabeledError
+			require.True(t, errors.As(tc.err, &lerr), "expected a LabeledError")
+			for _, label := range tc.labels {
+				assert.True(t, lerr.HasErrorLabel(label), "expected label %q", label)
+			}
 		})
 	}
 }
@@ -760,3 +817,259 @@ func (n netErr) Temporary() bool {
 }
 
 var _ net.Error = (*netErr)(nil)
+
+func TestErrorCodes(t *testing.T) {
+	tests := []struct {
+		name  string
+		input error
+		want  []int
+	}{
+		{
+			name:  "nil error",
+			input: nil,
+			want:  nil,
+		},
+		{
+			name:  "non-server error",
+			input: errors.New("boom"),
+			want:  []int{},
+		},
+		{
+			name:  "CommandError single code",
+			input: CommandError{Code: 1},
+			want:  []int{1},
+		},
+		{
+			name:  "WriteError single code",
+			input: WriteError{Code: 1},
+			want:  []int{1},
+		},
+		{
+			name:  "WriteException write errors only",
+			input: WriteException{WriteErrors: WriteErrors{{Code: 1}, {Code: 2}}},
+			want:  []int{1, 2},
+		},
+		{
+			name:  "WriteException with write concern error",
+			input: WriteException{WriteErrors: WriteErrors{{Code: 1}}, WriteConcernError: &WriteConcernError{Code: 2}},
+			want:  []int{1, 2},
+		},
+		{
+			name: "BulkWriteException write errors only",
+			input: BulkWriteException{
+				WriteErrors: []BulkWriteError{
+					{WriteError: WriteError{Code: 1}},
+					{WriteError: WriteError{Code: 2}},
+				},
+			},
+			want: []int{1, 2},
+		},
+		{
+			name: "BulkWriteException with write concern error",
+			input: BulkWriteException{
+				WriteErrors: []BulkWriteError{
+					{WriteError: WriteError{Code: 1}},
+					{WriteError: WriteError{Code: 2}},
+				},
+				WriteConcernError: &WriteConcernError{Code: 3},
+			},
+			want: []int{1, 2, 3},
+		},
+		{
+			name:  "driver.Error wraps to CommandError",
+			input: driver.Error{Code: 1, Message: "shutdown in progress"},
+			want:  []int{1},
+		},
+		{
+			name:  "wrapped driver.Error",
+			input: fmt.Errorf("context: %w", driver.Error{Code: 1, Message: "ExceededTimeLimit"}),
+			want:  []int{1},
+		},
+		{
+			input: wrapErrors(driver.Error{Code: 1, Message: "Custom error"}),
+			name:  "double wrapped driver.Error",
+			want:  []int{1},
+		},
+		{
+			name:  "already wrapped CommandError",
+			input: CommandError{Code: 1},
+			want:  []int{1},
+		},
+		{
+			name:  "CommandError wrapped in fmt.Errorf",
+			input: fmt.Errorf("operation failed: %w", CommandError{Code: 1}),
+			want:  []int{1},
+		},
+		{
+			name: "WriteException wrapped in fmt.Errorf",
+			input: fmt.Errorf("batch failed: %w", WriteException{
+				WriteErrors: WriteErrors{{Code: 1}, {Code: 2}},
+			}),
+			want: []int{1, 2},
+		},
+		{
+			name: "BulkWriteException with all error types",
+			input: BulkWriteException{
+				WriteErrors: []BulkWriteError{
+					{WriteError: WriteError{Code: 1}},
+					{WriteError: WriteError{Code: 2}},
+					{WriteError: WriteError{Code: 1}},
+				},
+				WriteConcernError: &WriteConcernError{Code: 2},
+			},
+			want: []int{1, 2, 1, 2},
+		},
+		{
+			name:  "driver.Error with multiple fields",
+			input: driver.Error{Code: 1, Message: "test", Name: "TestError", Labels: []string{"label1"}},
+			want:  []int{1},
+		},
+		{
+			name:  "topology.ErrTopologyClosed converts to ErrClientDisconnected",
+			input: topology.ErrTopologyClosed,
+			want:  []int{},
+		},
+		{
+			name:  "ClientBulkWriteException single write error",
+			input: ClientBulkWriteException{WriteErrors: map[int]WriteError{0: {Code: 7}}},
+			want:  []int{7},
+		},
+		{
+			name:  "ClientBulkWriteException single write concern error",
+			input: ClientBulkWriteException{WriteConcernErrors: []WriteConcernError{{Code: 8}}},
+			want:  []int{8},
+		},
+		{
+			name:  "ClientBulkWriteException top-level write error only",
+			input: ClientBulkWriteException{WriteError: &WriteError{Code: 9}},
+			want:  []int{9},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, ErrorCodes(tt.input))
+		})
+	}
+}
+
+func TestClientBulkWriteException_ErrorCodes(t *testing.T) {
+	tests := []struct {
+		name  string
+		input ClientBulkWriteException
+		want  []int
+	}{
+		{
+			name:  "empty",
+			input: ClientBulkWriteException{},
+			want:  []int{},
+		},
+		{
+			name:  "top-level write error",
+			input: ClientBulkWriteException{WriteError: &WriteError{Code: 1}},
+			want:  []int{1},
+		},
+		{
+			name:  "write concern errors",
+			input: ClientBulkWriteException{WriteConcernErrors: []WriteConcernError{{Code: 2}, {Code: 3}}},
+			want:  []int{2, 3},
+		},
+		{
+			name:  "write errors (map)",
+			input: ClientBulkWriteException{WriteErrors: map[int]WriteError{0: {Code: 4}, 1: {Code: 5}}},
+			want:  []int{4, 5},
+		},
+		{
+			name: "all sources combined",
+			input: ClientBulkWriteException{
+				WriteError:         &WriteError{Code: 10},
+				WriteConcernErrors: []WriteConcernError{{Code: 11}},
+				WriteErrors:        map[int]WriteError{0: {Code: 12}},
+			},
+			want: []int{10, 11, 12},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.ElementsMatch(
+				t,
+				tt.want,
+				tt.input.ErrorCodes(),
+				"%T.ErrorCodes method",
+				tt.input,
+			)
+
+			require.ElementsMatch(
+				t,
+				tt.want,
+				ErrorCodes(tt.input),
+				"mongo.ErrorCodes(%T)",
+				tt.input,
+			)
+		})
+	}
+}
+
+func TestErrorCodesNoDoubleWrapping(t *testing.T) {
+	driverErr := driver.Error{Code: 1, Message: "test error"}
+
+	// Wrap it once
+	wrapped := wrapErrors(driverErr)
+	cmdErr, ok := wrapped.(CommandError)
+	require.True(t, ok, "wrapErrors should return CommandError")
+	require.Equal(t, int32(1), cmdErr.Code)
+
+	// Call ErrorCodes on the wrapped error
+	codes := ErrorCodes(wrapped)
+	require.Equal(t, []int{1}, codes)
+
+	// The wrapped error's structure should not have changed
+	cmdErrAfter, ok := wrapped.(CommandError)
+	require.True(t, ok, "error should still be CommandError")
+	require.Equal(t, cmdErr.Code, cmdErrAfter.Code)
+
+	// Verify that calling ErrorCodes again gives same result
+	codes2 := ErrorCodes(wrapped)
+	require.Equal(t, codes, codes2)
+}
+
+// TestClientBulkWriteExceptionUnwrap asserts that the exception exposes the
+// top-level error it reports, so that errors.Is and errors.As still see it.
+func TestClientBulkWriteExceptionUnwrap(t *testing.T) {
+	t.Run("exposes the wrapped error", func(t *testing.T) {
+		bwe := ClientBulkWriteException{
+			WriteError: &WriteError{Message: context.DeadlineExceeded.Error()},
+			wrapped:    context.DeadlineExceeded,
+		}
+		require.ErrorIs(t, bwe, context.DeadlineExceeded,
+			"expected the exception to unwrap to the wrapped error")
+	})
+
+	t.Run("no wrapped error", func(t *testing.T) {
+		var bwe ClientBulkWriteException
+		require.Nil(t, bwe.Unwrap(), "expected a nil wrapped error")
+		require.False(t, errors.Is(bwe, context.DeadlineExceeded),
+			"expected the exception not to unwrap to a timeout")
+	})
+
+	// wrapErrors must return the exception as-is rather than remapping it via a
+	// sentinel it unwraps to, which would discard the exception and its partial
+	// result.
+	t.Run("is not remapped by wrapErrors", func(t *testing.T) {
+		bwe := ClientBulkWriteException{
+			WriteError: &WriteError{Message: topology.ErrTopologyClosed.Error()},
+			wrapped:    topology.ErrTopologyClosed,
+		}
+
+		got := wrapErrors(bwe)
+
+		require.ErrorIs(t, got, topology.ErrTopologyClosed,
+			"expected the exception to be returned unchanged")
+		require.False(t, errors.Is(got, ErrClientDisconnected),
+			"expected the exception not to be remapped to ErrClientDisconnected")
+		var gotException ClientBulkWriteException
+		require.True(t, errors.As(got, &gotException),
+			"expected a ClientBulkWriteException, got %T: %v", got, got)
+	})
+}

@@ -8,9 +8,16 @@ package mongo
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
+	"fmt"
+	"io"
 	"math"
+	"net"
 	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,6 +33,7 @@ import (
 	"github.com/pritunl/mongo-go-driver/v2/tag"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/mongocrypt"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/topology"
+	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/xoptions"
 )
 
 var bgCtx = context.Background()
@@ -514,4 +522,325 @@ func TestClient(t *testing.T) {
 		errmsg := `invalid value "-1s" for "Timeout": value must be positive`
 		assert.Equal(t, errmsg, err.Error(), "expected error %v, got %v", errmsg, err.Error())
 	})
+	t.Run("TLS handshake with a non-TLS server reports a TLS record header error", func(t *testing.T) {
+		t.Parallel()
+
+		// End-to-end check that a TLS-enabled Client pointed at a server that
+		// doesn't speak TLS reports the failure as a tls.RecordHeaderError
+		// rather than as a socket error.
+		addr := bootstrapNonTLSServer(t)
+
+		failures := make(chan error, 10)
+		client := setupClient(options.Client().
+			ApplyURI("mongodb://" + addr).
+			SetDirect(true).
+			SetTLSConfig(&tls.Config{InsecureSkipVerify: true}).
+			SetServerSelectionTimeout(3 * time.Second).
+			SetServerMonitor(&event.ServerMonitor{
+				ServerHeartbeatFailed: func(evt *event.ServerHeartbeatFailedEvent) {
+					select {
+					case failures <- evt.Failure:
+					default:
+					}
+				},
+			}))
+		defer func() { _ = client.Disconnect(bgCtx) }()
+
+		pingErr := client.Ping(bgCtx, nil)
+		require.Error(t, pingErr, "expected Ping to fail against a non-TLS server")
+
+		var recordHeaderErr tls.RecordHeaderError
+
+		select {
+		case failure := <-failures:
+			assert.True(t,
+				errors.As(failure, &recordHeaderErr),
+				"expected the heartbeat failure to be a tls.RecordHeaderError, but got %[1]T: %[1]v",
+				failure)
+		case <-time.After(10 * time.Second):
+			t.Fatal("timed out waiting for a ServerHeartbeatFailedEvent")
+		}
+
+		var sse topology.ServerSelectionError
+		require.True(t,
+			errors.As(pingErr, &sse),
+			"expected a topology.ServerSelectionError, but got %[1]T: %[1]v",
+			pingErr)
+		require.Len(t, sse.Desc.Servers, 1, "expected exactly 1 server in the topology description")
+		assert.True(t,
+			errors.As(sse.Desc.Servers[0].LastError, &recordHeaderErr),
+			"expected the server's last error to be a tls.RecordHeaderError, but got %[1]T: %[1]v",
+			sse.Desc.Servers[0].LastError)
+	})
+}
+
+// bootstrapNonTLSServer starts a listener that responds to every connection with
+// bytes that aren't a valid TLS record, so a TLS client handshaking with it fails
+// with a tls.RecordHeaderError. It returns the listener's address.
+func bootstrapNonTLSServer(t *testing.T) string {
+	t.Helper()
+
+	l, err := net.Listen("tcp", "localhost:0")
+	require.NoError(t, err, "could not set up a listener")
+	t.Cleanup(func() { _ = l.Close() })
+
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				if _, err := c.Write([]byte("not a TLS server")); err != nil {
+					return
+				}
+				_, _ = io.Copy(io.Discard, c)
+			}()
+		}
+	}()
+
+	return l.Addr().String()
+}
+
+func TestClientAppendDriverInfo(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		appended     []options.DriverInfo
+		wantName     string
+		wantVersion  string
+		wantPlatform string
+	}{
+		{
+			name:        "gap in the middle",
+			appended:    []options.DriverInfo{{Name: "F1", Version: "1.0"}, {Name: "F2"}, {Name: "F3", Version: "2.0"}},
+			wantName:    "F1|F2|F3",
+			wantVersion: "1.0||2.0",
+		},
+		{
+			name:        "leading gap",
+			appended:    []options.DriverInfo{{Name: "F1"}, {Name: "F2", Version: "2.0"}},
+			wantName:    "F1|F2",
+			wantVersion: "|2.0",
+		},
+		{
+			name:        "trailing delimiter retained",
+			appended:    []options.DriverInfo{{Name: "F1", Version: "1.0"}, {Name: "F2"}},
+			wantName:    "F1|F2",
+			wantVersion: "1.0|",
+		},
+		{
+			name:        "equal versions do not collapse",
+			appended:    []options.DriverInfo{{Name: "F1", Version: "1.0"}, {Name: "F2", Version: "1.0"}},
+			wantName:    "F1|F2",
+			wantVersion: "1.0|1.0",
+		},
+		{
+			name:        "equal names do not collapse",
+			appended:    []options.DriverInfo{{Name: "F1", Version: "1.0"}, {Name: "F1", Version: "2.0"}},
+			wantName:    "F1|F1",
+			wantVersion: "1.0|2.0",
+		},
+		{
+			name:        "duplicates still deduplicate",
+			appended:    []options.DriverInfo{{Name: "F1", Version: "1.0"}, {Name: "F1", Version: "1.0"}},
+			wantName:    "F1",
+			wantVersion: "1.0",
+		},
+		{
+			name:        "all versions absent",
+			appended:    []options.DriverInfo{{Name: "F1"}, {Name: "F2"}},
+			wantName:    "F1|F2",
+			wantVersion: "|",
+		},
+		{
+			name:        "all names absent",
+			appended:    []options.DriverInfo{{Version: "1.0"}, {Version: "2.0"}},
+			wantName:    "|",
+			wantVersion: "1.0|2.0",
+		},
+		{
+			name:         "platform does not deduplicate",
+			appended:     []options.DriverInfo{{Name: "F1", Platform: "p1"}, {Name: "F2", Platform: "p1"}},
+			wantName:     "F1|F2",
+			wantVersion:  "|",
+			wantPlatform: "p1|p1",
+		},
+		{
+			// Platform is not positional: only non-empty values contribute an
+			// entry, so an absent platform adds nothing.
+			name:         "platform skips absent values",
+			appended:     []options.DriverInfo{{Name: "F1", Platform: "p1"}, {Name: "F2"}},
+			wantName:     "F1|F2",
+			wantVersion:  "|",
+			wantPlatform: "p1",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			client := &Client{currentDriverInfo: &atomic.Pointer[options.DriverInfo]{}}
+			for _, info := range test.appended {
+				client.AppendDriverInfo(info)
+			}
+
+			got := client.currentDriverInfo.Load()
+			require.NotNil(t, got)
+			assert.Equal(t, test.wantName, got.Name, "name")
+			assert.Equal(t, test.wantVersion, got.Version, "version")
+			assert.Equal(t, test.wantPlatform, got.Platform, "platform")
+		})
+	}
+}
+
+// TestClientAppendDriverInfoConcurrent asserts that concurrent appends neither
+// race nor lose an entry. Comment out the driverInfoMu lock in
+// AppendDriverInfo and run with -race to see this fail.
+func TestClientAppendDriverInfoConcurrent(t *testing.T) {
+	t.Parallel()
+
+	const goroutines = 8
+
+	client := &Client{currentDriverInfo: &atomic.Pointer[options.DriverInfo]{}}
+
+	var wg sync.WaitGroup
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+
+		go func(i int) {
+			defer wg.Done()
+
+			client.AppendDriverInfo(options.DriverInfo{
+				Name:    fmt.Sprintf("F%d", i),
+				Version: fmt.Sprintf("%d.0", i),
+			})
+		}(i)
+	}
+
+	wg.Wait()
+
+	got := client.currentDriverInfo.Load()
+	require.NotNil(t, got)
+
+	// Every append must be represented, so each field has one entry per
+	// goroutine. Order is not deterministic, but the count is.
+	assert.Len(t, strings.Split(got.Name, "|"), goroutines, "name entries")
+	assert.Len(t, strings.Split(got.Version, "|"), goroutines, "version entries")
+}
+
+func TestClientAppendDriverInfoErr(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		info    options.DriverInfo
+		wantErr bool
+	}{
+		{
+			name: "no delimiter",
+			info: options.DriverInfo{Name: "F1", Version: "1.0", Platform: "p1"},
+		},
+		{
+			name:    "delimiter in name",
+			info:    options.DriverInfo{Name: "F|1", Version: "1.0", Platform: "p1"},
+			wantErr: true,
+		},
+		{
+			name:    "delimiter in version",
+			info:    options.DriverInfo{Name: "F1", Version: "1|0", Platform: "p1"},
+			wantErr: true,
+		},
+		{
+			name:    "delimiter in platform",
+			info:    options.DriverInfo{Name: "F1", Version: "1.0", Platform: "p|1"},
+			wantErr: true,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			client := &Client{currentDriverInfo: &atomic.Pointer[options.DriverInfo]{}}
+
+			err := client.AppendDriverInfoErr(test.info)
+			if !test.wantErr {
+				require.NoError(t, err)
+				require.NotNil(t, client.currentDriverInfo.Load())
+
+				return
+			}
+
+			require.Error(t, err)
+
+			// Nothing is appended when the DriverInfo is rejected, so no
+			// partial entry can shift the index of a later one.
+			assert.Nil(t, client.currentDriverInfo.Load(), "expected no metadata to be stored")
+			assert.Empty(t, client.driverInfoEntries, "expected no entry to be recorded")
+		})
+	}
+}
+
+// TestClientAppendDriverInfoDropsInvalid asserts that the error-free variant
+// ignores a DriverInfo containing the delimiter rather than appending it.
+func TestClientAppendDriverInfoDropsInvalid(t *testing.T) {
+	t.Parallel()
+
+	client := &Client{currentDriverInfo: &atomic.Pointer[options.DriverInfo]{}}
+
+	client.AppendDriverInfo(options.DriverInfo{Name: "F1", Version: "1.0"})
+	client.AppendDriverInfo(options.DriverInfo{Name: "F|2", Version: "2.0"})
+
+	got := client.currentDriverInfo.Load()
+	require.NotNil(t, got)
+	assert.Equal(t, "F1", got.Name, "name")
+	assert.Equal(t, "1.0", got.Version, "version")
+}
+
+func TestClientBulkWriteCollectionUUIDs(t *testing.T) {
+	writes := []ClientBulkWrite{
+		{Database: "db", Collection: "c0", Model: NewClientInsertOneModel().SetDocument(bson.D{{"foo", 42}})},
+		{Database: "db", Collection: "c1", Model: NewClientInsertOneModel().SetDocument(bson.D{{"foo", 42}})},
+	}
+
+	testCases := []struct {
+		name  string
+		uuids [][]byte
+		want  string
+	}{
+		{
+			name:  "too few",
+			uuids: [][]byte{[]byte("0123456789abcdef")},
+			want:  "invalid collectionUUIDs: got 1 UUIDs for 2 writes",
+		},
+		{
+			name:  "too many",
+			uuids: make([][]byte, 3),
+			want:  "invalid collectionUUIDs: got 3 UUIDs for 2 writes",
+		},
+		{
+			name:  "empty",
+			uuids: [][]byte{},
+			want:  "invalid collectionUUIDs: got 0 UUIDs for 2 writes",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := options.ClientBulkWrite()
+			err := xoptions.SetInternalClientBulkWriteOptions(opts, "collectionUUIDs", tc.uuids)
+			require.NoError(t, err, "SetInternalClientBulkWriteOptions error: %v", err)
+
+			// The length check runs before any session or server selection
+			// work, so an unconnected client is enough to reach it.
+			client, err := newClient()
+			require.NoError(t, err, "newClient error: %v", err)
+
+			_, err = client.BulkWrite(context.Background(), writes, opts)
+			assert.EqualError(t, err, tc.want)
+		})
+	}
 }

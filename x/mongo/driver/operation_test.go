@@ -10,7 +10,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +22,7 @@ import (
 	"github.com/pritunl/mongo-go-driver/v2/internal/csot"
 	"github.com/pritunl/mongo-go-driver/v2/internal/handshake"
 	"github.com/pritunl/mongo-go-driver/v2/internal/require"
+	"github.com/pritunl/mongo-go-driver/v2/internal/serverselector"
 	"github.com/pritunl/mongo-go-driver/v2/internal/uuid"
 	"github.com/pritunl/mongo-go-driver/v2/mongo/address"
 	"github.com/pritunl/mongo-go-driver/v2/mongo/readconcern"
@@ -80,12 +83,9 @@ func TestOperation(t *testing.T) {
 			_, err := op.selectServer(context.Background(), 1, nil)
 			noerr(t, err)
 
-			// Assert the selector is an operation selector wrapper.
-			oss, ok := d.params.selector.(*opServerSelector)
-			require.True(t, ok)
-
-			if !cmp.Equal(oss.selector, want) {
-				t.Errorf("Did not get expected server selector. got %v; want %v", oss.selector, want)
+			// Selector is always wrapped with Deprioritized, even when deprioritized is nil.
+			if _, ok := d.params.selector.(*serverselector.Deprioritized); !ok {
+				t.Errorf("Expected Deprioritized wrapper around server selector, got %T", d.params.selector)
 			}
 		})
 		t.Run("uses a default server selector", func(t *testing.T) {
@@ -386,7 +386,8 @@ func TestOperation(t *testing.T) {
 		rpWithTags := bsoncore.BuildDocumentFromElements(nil,
 			bsoncore.AppendStringElement(nil, "mode", "secondaryPreferred"),
 			bsoncore.BuildArrayElement(nil, "tags",
-				bsoncore.Value{Type: bsoncore.TypeEmbeddedDocument,
+				bsoncore.Value{
+					Type: bsoncore.TypeEmbeddedDocument,
 					Data: bsoncore.BuildDocumentFromElements(nil,
 						bsoncore.AppendStringElement(nil, "disk", "ssd"),
 						bsoncore.AppendStringElement(nil, "use", "reporting"),
@@ -408,7 +409,8 @@ func TestOperation(t *testing.T) {
 		rpWithAllOptions := bsoncore.BuildDocumentFromElements(nil,
 			bsoncore.AppendStringElement(nil, "mode", "secondaryPreferred"),
 			bsoncore.BuildArrayElement(nil, "tags",
-				bsoncore.Value{Type: bsoncore.TypeEmbeddedDocument,
+				bsoncore.Value{
+					Type: bsoncore.TypeEmbeddedDocument,
 					Data: bsoncore.BuildDocumentFromElements(nil,
 						bsoncore.AppendStringElement(nil, "disk", "ssd"),
 						bsoncore.AppendStringElement(nil, "use", "reporting"),
@@ -674,6 +676,67 @@ func TestOperation(t *testing.T) {
 		assert.ErrorIs(t, err, ErrDeadlineWouldBeExceeded)
 		assert.ErrorIs(t, err, context.DeadlineExceeded)
 	})
+	t.Run("NoWritesPerformed on the first attempt returns the current error", func(t *testing.T) {
+		labels := bson.A{"SystemOverloadedError", "NoWritesPerformed"}
+		const errorCode int32 = 262 // ExceededTimeLimit
+
+		executeInsert := func(t *testing.T, response bson.D) error {
+			t.Helper()
+
+			doc, err := bson.Marshal(response)
+			require.NoError(t, err, "Marshal error: %v", err)
+
+			conn := &mockConnection{rReadWM: createExhaustServerResponse(doc, false)}
+			op := Operation{
+				CommandFn: func(dst []byte, _ description.SelectedServer) ([]byte, error) {
+					return bsoncore.AppendInt32Element(dst, "insert", 1), nil
+				},
+				Database:   "foobar",
+				Deployment: SingleConnectionDeployment{C: mnet.NewConnection(conn)},
+				Type:       Write,
+			}
+
+			return op.Execute(context.Background())
+		}
+
+		t.Run("command error", func(t *testing.T) {
+			err := executeInsert(t, bson.D{
+				{Key: "ok", Value: 0},
+				{Key: "code", Value: errorCode},
+				{Key: "codeName", Value: "ExceededTimeLimit"},
+				{Key: "errmsg", Value: "operation was interrupted"},
+				{Key: "errorLabels", Value: labels},
+			})
+
+			require.Error(t, err, "expected an error from Execute(), got nil")
+
+			var cerr Error
+			require.True(t, errors.As(err, &cerr), "expected an Error, got %v", err)
+			require.Equal(t, errorCode, cerr.Code, "expected error code 262")
+			require.True(t, cerr.HasErrorLabel(NoWritesPerformed),
+				"expected the error to have the NoWritesPerformed label")
+		})
+		t.Run("write concern error", func(t *testing.T) {
+			err := executeInsert(t, bson.D{
+				{Key: "ok", Value: 1},
+				{Key: "n", Value: 0},
+				{Key: "writeConcernError", Value: bson.D{
+					{Key: "code", Value: errorCode},
+					{Key: "codeName", Value: "ExceededTimeLimit"},
+					{Key: "errmsg", Value: "operation was interrupted"},
+					{Key: "errorLabels", Value: labels},
+				}},
+			})
+
+			require.Error(t, err, "expected an error from Execute(), got nil")
+
+			var wce WriteCommandError
+			require.True(t, errors.As(err, &wce), "expected a WriteCommandError, got %v", err)
+			require.NotNil(t, wce.WriteConcernError, "expected a write concern error")
+			require.True(t, wce.HasErrorLabel(NoWritesPerformed),
+				"expected the error to have the NoWritesPerformed label")
+		})
+	})
 }
 
 func createExhaustServerResponse(response bsoncore.Document, moreToCome bool) []byte {
@@ -695,7 +758,7 @@ func assertExhaustAllowedSet(t *testing.T, wm []byte, expected bool) {
 	if !ok {
 		t.Fatal("could not read wm header")
 	}
-	flags, wm, ok := wiremessage.ReadMsgFlags(wm)
+	flags, _, ok := wiremessage.ReadMsgFlags(wm)
 	if !ok {
 		t.Fatal("could not read wm flags")
 	}
@@ -862,6 +925,19 @@ func TestRetry(t *testing.T) {
 	})
 }
 
+func TestOperation_networkError(t *testing.T) {
+	inner := errors.New("connection(host:27017[-1]) incomplete read of message header")
+
+	err := Operation{}.networkError(inner)
+	require.NotNil(t, err)
+
+	msg := err.Error()
+	require.Equal(t, 1, strings.Count(msg, inner.Error()),
+		"expected the wrapped error message to appear exactly once in %q", msg)
+	require.False(t, strings.HasPrefix(msg, " "),
+		"expected no leading space in %q", msg)
+}
+
 func TestDecodeOpReply(t *testing.T) {
 	t.Parallel()
 
@@ -879,126 +955,20 @@ func TestDecodeOpReply(t *testing.T) {
 		reply := Operation{}.decodeOpReply(wm)
 		assert.Equal(t, []bsoncore.Document(nil), reply.documents)
 	})
-}
 
-func TestFilterDeprioritizedServers(t *testing.T) {
-	t.Parallel()
+	// A malicious or malformed OP_REPLY that sets the QueryFailure flag but
+	// returns no documents must not index into an empty slice.
+	t.Run("QueryFailure flag set with no documents", func(t *testing.T) {
+		t.Parallel()
 
-	tests := []struct {
-		name          string
-		deprioritized []description.Server
-		candidates    []description.Server
-		want          []description.Server
-	}{
-		{
-			name:       "empty",
-			candidates: []description.Server{},
-			want:       []description.Server{},
-		},
-		{
-			name:       "nil candidates",
-			candidates: nil,
-			want:       []description.Server{},
-		},
-		{
-			name: "nil deprioritized server list",
-			candidates: []description.Server{
-				{
-					Addr: address.Address("mongodb://localhost:27017"),
-				},
-			},
-			want: []description.Server{
-				{
-					Addr: address.Address("mongodb://localhost:27017"),
-				},
-			},
-		},
-		{
-			name: "deprioritize single server candidate list",
-			candidates: []description.Server{
-				{
-					Addr: address.Address("mongodb://localhost:27017"),
-				},
-			},
-			deprioritized: []description.Server{
-				{
-					Addr: address.Address("mongodb://localhost:27017"),
-				},
-			},
-			want: []description.Server{
-				// Since all available servers were deprioritized, then the selector
-				// should return all candidates.
-				{
-					Addr: address.Address("mongodb://localhost:27017"),
-				},
-			},
-		},
-		{
-			name: "depriotirize one server in multi server candidate list",
-			candidates: []description.Server{
-				{
-					Addr: address.Address("mongodb://localhost:27017"),
-				},
-				{
-					Addr: address.Address("mongodb://localhost:27018"),
-				},
-				{
-					Addr: address.Address("mongodb://localhost:27019"),
-				},
-			},
-			deprioritized: []description.Server{
-				{
-					Addr: address.Address("mongodb://localhost:27017"),
-				},
-			},
-			want: []description.Server{
-				{
-					Addr: address.Address("mongodb://localhost:27018"),
-				},
-				{
-					Addr: address.Address("mongodb://localhost:27019"),
-				},
-			},
-		},
-		{
-			name: "depriotirize multiple servers in multi server candidate list",
-			deprioritized: []description.Server{
-				{
-					Addr: address.Address("mongodb://localhost:27017"),
-				},
-				{
-					Addr: address.Address("mongodb://localhost:27018"),
-				},
-			},
-			candidates: []description.Server{
-				{
-					Addr: address.Address("mongodb://localhost:27017"),
-				},
-				{
-					Addr: address.Address("mongodb://localhost:27018"),
-				},
-				{
-					Addr: address.Address("mongodb://localhost:27019"),
-				},
-			},
-			want: []description.Server{
-				{
-					Addr: address.Address("mongodb://localhost:27019"),
-				},
-			},
-		},
-	}
-
-	for _, tc := range tests {
-		tc := tc // Capture the range variable.
-
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			got := filterDeprioritizedServers(tc.candidates, tc.deprioritized)
-			assert.ElementsMatch(t, got, tc.want)
-		})
-	}
+		var wm []byte
+		wm = wiremessage.AppendReplyFlags(wm, wiremessage.QueryFailure)
+		wm = wiremessage.AppendReplyCursorID(wm, int64(0))
+		wm = wiremessage.AppendReplyStartingFrom(wm, 0)
+		wm = wiremessage.AppendReplyNumberReturned(wm, 0)
+		reply := Operation{}.decodeOpReply(wm)
+		assert.Error(t, reply.err)
+	})
 }
 
 func TestMarshalBSONWriteConcern(t *testing.T) {
@@ -1088,6 +1058,114 @@ func BenchmarkRedactStartedInformationCmd(b *testing.B) {
 			for i := 0; i < b.N; i++ {
 				redactStartedInformationCmd(info)
 			}
+		})
+	}
+}
+
+func TestOverloadBackoff(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		base    time.Duration
+		attempt uint
+		want    time.Duration
+	}{
+		{
+			name:    "first retry",
+			base:    100 * time.Millisecond,
+			attempt: 1,
+			want:    200 * time.Millisecond,
+		},
+		{
+			name:    "second retry",
+			base:    100 * time.Millisecond,
+			attempt: 2,
+			want:    400 * time.Millisecond,
+		},
+		{
+			name:    "third retry",
+			base:    100 * time.Millisecond,
+			attempt: 3,
+			want:    800 * time.Millisecond,
+		},
+		{
+			name:    "capped at backoffMax",
+			base:    100 * time.Millisecond,
+			attempt: 7,
+			want:    backoffMax,
+		},
+		{
+			name:    "no overflow for large attempts",
+			base:    100 * time.Millisecond,
+			attempt: 1000,
+			want:    backoffMax,
+		},
+	}
+
+	for _, test := range tests {
+		test := test
+
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			require.Equal(t, test.want, overloadBackoff(test.base, test.attempt))
+		})
+	}
+}
+
+func TestServerBaseBackoff(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		err  error
+		want time.Duration
+	}{
+		{
+			name: "nil error",
+			err:  nil,
+			want: 0,
+		},
+		{
+			name: "unrelated error",
+			err:  errors.New("foo"),
+			want: 0,
+		},
+		{
+			name: "command error without baseBackoffMS",
+			err:  Error{},
+			want: 0,
+		},
+		{
+			name: "command error with baseBackoffMS",
+			err:  Error{BaseBackoff: 50 * time.Millisecond},
+			want: 50 * time.Millisecond,
+		},
+		{
+			name: "wrapped command error with baseBackoffMS",
+			err:  fmt.Errorf("wrapped: %w", Error{BaseBackoff: 50 * time.Millisecond}),
+			want: 50 * time.Millisecond,
+		},
+		{
+			name: "write command error without baseBackoffMS",
+			err:  WriteCommandError{},
+			want: 0,
+		},
+		{
+			name: "write command error with baseBackoffMS",
+			err:  WriteCommandError{BaseBackoff: 50 * time.Millisecond},
+			want: 50 * time.Millisecond,
+		},
+	}
+
+	for _, test := range tests {
+		test := test
+
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			require.Equal(t, test.want, serverBaseBackoff(test.err))
 		})
 	}
 }

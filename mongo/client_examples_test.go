@@ -246,6 +246,22 @@ func ExampleConnect_kerberos() {
 	_ = client
 }
 
+type awsCredentialsProvider struct {
+	accessKeyID     string
+	secretAccessKey string
+	sessionToken    string
+}
+
+func (a *awsCredentialsProvider) Retrieve(_ context.Context) (
+	options.AWSCredentials, error,
+) {
+	return options.AWSCredentials{
+		AccessKeyID:     a.accessKeyID,
+		SecretAccessKey: a.secretAccessKey,
+		SessionToken:    a.sessionToken,
+	}, nil
+}
+
 func ExampleConnect_aWS() {
 	// Configure a Client with authentication using the MONGODB-AWS
 	// authentication mechanism. Credentials for this mechanism can come from
@@ -267,10 +283,12 @@ func ExampleConnect_aWS() {
 	// The order in which the driver searches for credentials is:
 	//
 	// 1. Credentials passed through the URI
-	// 2. Environment variables
-	// 3. ECS endpoint if and only if AWS_CONTAINER_CREDENTIALS_RELATIVE_URI is
+	// 2. Custom AWS credential provider (set by the AWSCredentialsProvider
+	//    field in options.Credential)
+	// 3. Environment variables
+	// 4. ECS endpoint if and only if AWS_CONTAINER_CREDENTIALS_RELATIVE_URI is
 	//    set
-	// 4. EC2 endpoint
+	// 5. EC2 endpoint
 	//
 	// The following examples set the appropriate credentials via the
 	// ClientOptions.SetAuth method. All of these credentials can be specified
@@ -352,6 +370,27 @@ func ExampleConnect_aWS() {
 		panic(err)
 	}
 	_ = ecClient
+
+	// Custom AWS credential provider
+
+	// Applications can authenticate using a custom AWS credential provider as
+	// well.
+	awsCredentialProvider := &awsCredentialsProvider{
+		accessKeyID:     accessKeyID,
+		secretAccessKey: secretAccessKey,
+		sessionToken:    sessionToken,
+	}
+
+	credential := options.Credential{
+		AuthMechanism:          "MONGODB-AWS",
+		AWSCredentialsProvider: awsCredentialProvider,
+	}
+	awsClient, err := mongo.Connect(
+		options.Client().SetAuth(credential))
+	if err != nil {
+		panic(err)
+	}
+	_ = awsClient
 }
 
 func ExampleConnect_stableAPI() {
@@ -563,7 +602,8 @@ func ExampleConnect_oIDC() {
 	// environment variable.
 	{
 		eksCallback := func(_ context.Context,
-			_ *options.OIDCArgs) (*options.OIDCCredential, error) {
+			_ *options.OIDCArgs,
+		) (*options.OIDCCredential, error) {
 			accessToken, err := os.ReadFile(
 				os.Getenv("AWS_WEB_IDENTITY_TOKEN_FILE"))
 			if err != nil {
@@ -610,7 +650,8 @@ func ExampleConnect_oIDC() {
 	// file location.
 	{
 		gkeCallback := func(_ context.Context,
-			_ *options.OIDCArgs) (*options.OIDCCredential, error) {
+			_ *options.OIDCArgs,
+		) (*options.OIDCCredential, error) {
 			accessToken, err := os.ReadFile(
 				"/var/run/secrets/kubernetes.io/serviceaccount/token")
 			if err != nil {
@@ -658,7 +699,8 @@ func ExampleConnect_oIDC() {
 	// for more information on various OIDC authentication flows.
 	{
 		humanCallback := func(ctx context.Context,
-			opts *options.OIDCArgs) (*options.OIDCCredential, error) {
+			opts *options.OIDCArgs,
+		) (*options.OIDCCredential, error) {
 			// idpInfo passed from the driver by asking the MongoDB server for
 			// the info configured for the username
 			idpInfo := opts.IDPInfo

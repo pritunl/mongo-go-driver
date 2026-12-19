@@ -15,8 +15,8 @@ import (
 
 	"github.com/pritunl/mongo-go-driver/v2/event"
 	"github.com/pritunl/mongo-go-driver/v2/internal/assert"
+	"github.com/pritunl/mongo-go-driver/v2/internal/handshake/operation"
 	"github.com/pritunl/mongo-go-driver/v2/internal/require"
-	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/operation"
 )
 
 func TestCMAPProse(t *testing.T) {
@@ -259,7 +259,6 @@ func TestCMAPProse(t *testing.T) {
 					assert.Equal(t, event.ReasonPoolClosed, evt.Reason, "expected reason %q, got %q",
 						event.ReasonPoolClosed, evt.Reason)
 				}
-
 			})
 		})
 	})

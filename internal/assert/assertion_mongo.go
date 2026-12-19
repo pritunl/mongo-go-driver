@@ -11,7 +11,6 @@ package assert
 
 import (
 	"context"
-	"fmt"
 	"reflect"
 	"time"
 	"unsafe"
@@ -45,18 +44,6 @@ func DifferentAddressRanges(t TestingT, a, b []byte) (ok bool) {
 
 	// Otherwise, calculate the overlap start and end and print the memory
 	// overlap error message.
-	min := func(a, b uintptr) uintptr {
-		if a < b {
-			return a
-		}
-		return b
-	}
-	max := func(a, b uintptr) uintptr {
-		if a > b {
-			return a
-		}
-		return b
-	}
 	overlapLow := max(aStart, bStart)
 	overlapHigh := min(aEnd, bEnd)
 
@@ -69,26 +56,6 @@ func DifferentAddressRanges(t TestingT, a, b []byte) (ok bool) {
 		overlapLow, overlapHigh)
 
 	return false
-}
-
-// EqualBSON asserts that the expected and actual BSON binary values are equal.
-// If the values are not equal, it prints both the binary and Extended JSON diff
-// of the BSON values. The provided BSON value types must implement the
-// fmt.Stringer interface.
-func EqualBSON(t TestingT, expected, actual interface{}) bool {
-	if h, ok := t.(tHelper); ok {
-		h.Helper()
-	}
-
-	return Equal(t,
-		expected,
-		actual,
-		`expected and actual BSON values do not match
-As Extended JSON:
-Expected: %s
-Actual  : %s`,
-		expected.(fmt.Stringer).String(),
-		actual.(fmt.Stringer).String())
 }
 
 // Soon runs the provided callback and fails the passed-in test if the callback

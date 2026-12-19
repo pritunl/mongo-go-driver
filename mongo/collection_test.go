@@ -21,15 +21,16 @@ import (
 	"github.com/pritunl/mongo-go-driver/v2/mongo/readpref"
 	"github.com/pritunl/mongo-go-driver/v2/mongo/writeconcern"
 	"github.com/pritunl/mongo-go-driver/v2/x/bsonx/bsoncore"
+	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/topology"
 )
 
 const (
-	testDbName = "unitTestDb"
+	testDBName = "unitTestDB"
 )
 
 func setupColl(name string, opts ...options.Lister[options.CollectionOptions]) *Collection {
-	db := setupDb(testDbName)
+	db := setupDB(testDBName)
 	return db.Collection(name, opts...)
 }
 
@@ -72,7 +73,7 @@ func TestCollection(t *testing.T) {
 		rcLocal := readconcern.Local()
 		wc1 := &writeconcern.WriteConcern{W: 10}
 
-		db := setupDb("foo", options.Database().SetReadPreference(rpPrimary).SetReadConcern(rcLocal))
+		db := setupDB("foo", options.Database().SetReadPreference(rpPrimary).SetReadConcern(rcLocal))
 		coll := db.Collection("bar", options.Collection().SetWriteConcern(wc1))
 		expected := &Collection{
 			readPreference: rpPrimary,
@@ -143,7 +144,7 @@ func TestCollection(t *testing.T) {
 	t.Run("database accessor", func(t *testing.T) {
 		coll := setupColl("bar")
 		dbName := coll.Database().Name()
-		assert.Equal(t, testDbName, dbName, "expected db name %v, got %v", testDbName, dbName)
+		assert.Equal(t, testDBName, dbName, "expected db name %v, got %v", testDBName, dbName)
 	})
 	t.Run("nil document error", func(t *testing.T) {
 		coll := setupColl("foo")
@@ -304,6 +305,80 @@ func TestNewFindArgsFromFindOneArgs(t *testing.T) {
 			t.Parallel()
 
 			assert.Equal(t, test.want, newFindArgsFromFindOneArgs(test.args))
+		})
+	}
+}
+
+func TestKeepInsertedIDs(t *testing.T) {
+	newResult := func(n int) []any {
+		result := make([]any, n)
+		for i := range result {
+			result[i] = i
+		}
+		return result
+	}
+
+	tests := []struct {
+		name        string
+		result      []any
+		writeErrors driver.WriteErrors
+		ordered     bool
+		want        []any
+	}{
+		{
+			name:    "no write errors",
+			result:  newResult(3),
+			ordered: false,
+			want:    newResult(3),
+		},
+		{
+			name:        "unordered, ascending write errors",
+			result:      newResult(5),
+			writeErrors: driver.WriteErrors{{Index: 1}, {Index: 3}},
+			ordered:     false,
+			want:        []any{0, 2, 4},
+		},
+		{
+			// The server does not guarantee ascending Index order for an
+			// unordered bulk write. Before the fix, this silently removed
+			// the wrong document.
+			name:        "unordered, out-of-order write errors",
+			result:      newResult(5),
+			writeErrors: driver.WriteErrors{{Index: 3}, {Index: 1}},
+			ordered:     false,
+			want:        []any{0, 2, 4},
+		},
+		{
+			// Regression test for GODRIVER-4096: before the fix, this
+			// input caused "slice bounds out of range [:-1]".
+			name:        "unordered, all documents fail, out of order",
+			result:      newResult(2),
+			writeErrors: driver.WriteErrors{{Index: 1}, {Index: 0}},
+			ordered:     false,
+			want:        []any{},
+		},
+		{
+			name:        "ordered, single write error",
+			result:      newResult(5),
+			writeErrors: driver.WriteErrors{{Index: 2}},
+			ordered:     true,
+			want:        []any{0, 1},
+		},
+		{
+			// Sanity check for the ordered path: stop at the earliest
+			// failed index, not at whichever error is listed first.
+			name:        "ordered, out-of-order write errors",
+			result:      newResult(2),
+			writeErrors: driver.WriteErrors{{Index: 1}, {Index: 0}},
+			ordered:     true,
+			want:        []any{},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := keepInsertedIDs(test.result, test.writeErrors, test.ordered)
+			require.Equal(t, test.want, got)
 		})
 	}
 }

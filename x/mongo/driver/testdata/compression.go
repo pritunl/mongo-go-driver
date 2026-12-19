@@ -13,7 +13,7 @@ import (
 	"io"
 	"sync"
 
-	"github.com/golang/snappy"
+	"github.com/klauspost/compress/snappy"
 	"github.com/klauspost/compress/zstd"
 	"github.com/pritunl/mongo-go-driver/x/mongo/driver/wiremessage"
 )

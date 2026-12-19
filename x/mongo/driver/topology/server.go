@@ -18,17 +18,16 @@ import (
 	"github.com/pritunl/mongo-go-driver/v2/bson"
 	"github.com/pritunl/mongo-go-driver/v2/event"
 	"github.com/pritunl/mongo-go-driver/v2/internal/driverutil"
+	"github.com/pritunl/mongo-go-driver/v2/internal/handshake/operation"
 	"github.com/pritunl/mongo-go-driver/v2/internal/logger"
 	"github.com/pritunl/mongo-go-driver/v2/mongo/address"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/connstring"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/description"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/mnet"
-	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/operation"
 )
 
 const minHeartbeatInterval = 500 * time.Millisecond
-const wireVersion42 = 8 // Wire version for MongoDB 4.2
 
 // Server state constants.
 const (
@@ -368,6 +367,12 @@ func (s *Server) ProcessHandshakeError(err error, startingGenerationNumber uint6
 		return
 	}
 
+	// Do not clear the pool when backpressure error label applied.
+	var de driver.Error
+	if errors.As(err, &de) && de.HasErrorLabel(driver.ErrSystemOverloadedError) {
+		return
+	}
+
 	// Must hold the processErrorLock while updating the server description and clearing the pool.
 	// Not holding the lock leads to possible out-of-order processing of pool.clear() and
 	// pool.ready() calls from concurrent server description updates.
@@ -513,8 +518,8 @@ func (s *Server) ProcessError(err error, describer mnet.Describer) driver.Proces
 		s.RequestImmediateCheck()
 
 		res := driver.ServerMarkedUnknown
-		// If the node is shutting down or is older than 4.2, we synchronously clear the pool
-		if cerr.NodeIsShuttingDown() || wireVersion == nil || wireVersion.Max < wireVersion42 {
+		// If the node is shutting down or unknown, we synchronously clear the pool.
+		if cerr.NodeIsShuttingDown() || wireVersion == nil {
 			res = driver.ConnectionPoolCleared
 			s.pool.clear(err, serviceID)
 		}
@@ -532,8 +537,8 @@ func (s *Server) ProcessError(err error, describer mnet.Describer) driver.Proces
 		s.RequestImmediateCheck()
 
 		res := driver.ServerMarkedUnknown
-		// If the node is shutting down or is older than 4.2, we synchronously clear the pool
-		if wcerr.NodeIsShuttingDown() || wireVersion == nil || wireVersion.Max < wireVersion42 {
+		// If the node is shutting down or unknown, we synchronously clear the pool.
+		if wcerr.NodeIsShuttingDown() || wireVersion == nil {
 			res = driver.ConnectionPoolCleared
 			s.pool.clear(err, serviceID)
 		}
@@ -611,7 +616,6 @@ func checkServerWithSignal(
 			conn.prevCanceled.Store(true)
 			_ = conn.close()
 		}
-
 	}(conn)
 
 	return checker.check(ctx)
@@ -807,9 +811,21 @@ func (s *Server) createConnection() *connection {
 	opts := copyConnectionOpts(s.cfg.connectionOpts)
 	opts = append(opts,
 		WithHandshaker(func(Handshaker) Handshaker {
-			return operation.NewHello().AppName(s.cfg.appname).Compressors(s.cfg.compressionOpts).
-				ServerAPI(s.cfg.serverAPI).OuterLibraryName(s.cfg.outerLibraryName).
-				OuterLibraryVersion(s.cfg.outerLibraryVersion).OuterLibraryPlatform(s.cfg.outerLibraryPlatform)
+			handshaker := operation.NewHello().AppName(s.cfg.appname).Compressors(s.cfg.compressionOpts).
+				ServerAPI(s.cfg.serverAPI)
+
+			if s.cfg.driverInfo != nil {
+				driverInfo := s.cfg.driverInfo.Load()
+				if driverInfo != nil {
+					handshaker = handshaker.OuterLibrary(&operation.OuterLibraryInfo{
+						Name:     driverInfo.Name,
+						Version:  driverInfo.Version,
+						Platform: driverInfo.Platform,
+					})
+				}
+			}
+
+			return handshaker
 		}),
 		// Override any monitors specified in options with nil to avoid monitoring heartbeats.
 		WithMonitor(func(*event.CommandMonitor) *event.CommandMonitor { return nil }),
@@ -842,7 +858,6 @@ func (s *Server) setupHeartbeatConnection(ctx context.Context) error {
 func (s *Server) createBaseOperation(conn *mnet.Connection) *operation.Hello {
 	return operation.
 		NewHello().
-		ClusterClock(s.cfg.clock).
 		Deployment(driver.SingleConnectionDeployment{C: conn}).
 		ServerAPI(s.cfg.serverAPI)
 }

@@ -67,12 +67,6 @@ func TestAtlas(t *testing.T) {
 			wantErr:     "",
 		},
 		{
-			name:        "Atlas with serverless",
-			envVar:      "ATLAS_SERVERLESS",
-			certKeyFile: "",
-			wantErr:     "",
-		},
-		{
 			name:        "Atlas with srv file on replica set",
 			envVar:      "ATLAS_SRV_REPL",
 			certKeyFile: "",
@@ -99,12 +93,6 @@ func TestAtlas(t *testing.T) {
 		{
 			name:        "Atlas with srv file on TLS 1.2",
 			envVar:      "ATLAS_SRV_TLS12",
-			certKeyFile: "",
-			wantErr:     "",
-		},
-		{
-			name:        "Atlas with srv file on serverless",
-			envVar:      "ATLAS_SRV_SERVERLESS",
 			certKeyFile: "",
 			wantErr:     "",
 		},
@@ -201,7 +189,7 @@ func createAtlasX509DevCertKeyFile(t *testing.T) string {
 
 	certFilePath := filepath.Join(t.TempDir(), "atlas_x509_dev_cert.pem")
 
-	err = os.WriteFile(certFilePath, certBytes, 0600)
+	err = os.WriteFile(certFilePath, certBytes, 0o600)
 	require.NoError(t, err, "failed to write ATLAS_X509_DEV_CERT_BASE64 to file")
 
 	return certFilePath
@@ -218,7 +206,7 @@ func createAtlasX509DevCertKeyFileNoUser(t *testing.T) string {
 
 	keyFilePath := filepath.Join(t.TempDir(), "atlas_x509_dev_cert_no_user.pem")
 
-	err = os.WriteFile(keyFilePath, keyBytes, 0600)
+	err = os.WriteFile(keyFilePath, keyBytes, 0o600)
 	require.NoError(t, err, "failed to write ATLAS_X509_DEV_CERT_NOUSER_BASE64 to file")
 
 	return keyFilePath

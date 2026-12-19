@@ -364,6 +364,24 @@ func TestGridFS(x *testing.T) {
 			assert.Equal(mt, mongo.ErrMissingGridFSChunkSize, err,
 				"expected error %v, got %v", mongo.ErrMissingGridFSChunkSize, err)
 		})
+		mt.Run("error if files collection document has a negative chunkSize", func(mt *mtest.T) {
+			for _, length := range []int64{0, 10} {
+				oid := bson.NewObjectID()
+				filesDoc := bson.D{
+					{"_id", oid},
+					{"length", length},
+					{"chunkSize", int32(-1)},
+					{"filename", "filename"},
+				}
+				_, err := mt.DB.Collection("fs.files").InsertOne(context.Background(), filesDoc)
+				require.NoError(mt, err, "InsertOne error for files collection: %v", err)
+
+				bucket := mt.DB.GridFSBucket()
+				_, err = bucket.OpenDownloadStream(context.Background(), oid)
+				assert.ErrorContains(mt, err, "negative 'chunkSize'", "length %d", length)
+				_ = bucket.Drop(context.Background())
+			}
+		})
 		mt.Run("cursor error during read after downloading", func(mt *mtest.T) {
 			// To simulate a cursor error we upload a file larger than the 16MB default batch size,
 			// so the underlying cursor remains open on the server. Since the ReadDeadline is
@@ -527,6 +545,41 @@ func TestGridFS(x *testing.T) {
 
 		assert.NoError(mt, err, "Find error: %v", err)
 	})
+}
+
+// 1. Aborting an upload with an injected file ID does not delete other files' chunks
+func TestGridFSProse_Case1_AbortUploadWithInjectedFileID(t *testing.T) {
+	mt := mtest.New(t, mtest.NewOptions().MinServerVersion("5.0"))
+	mt.Setup()
+
+	bucket := mt.DB.GridFSBucket()
+	err := bucket.Drop(context.Background())
+	require.NoError(mt, err, "Drop error: %v", err)
+
+	file1Bytes := []byte("file1")
+	_, err = bucket.UploadFromStream(context.Background(), "file1", bytes.NewReader(file1Bytes))
+	require.NoError(mt, err, "UploadFromStream error: %v", err)
+
+	injectedID := bson.D{{"$gt", bson.MinKey{}}}
+	uploadOpts := options.GridFSUpload().SetChunkSizeBytes(2)
+	uploadStream, err := bucket.OpenUploadStreamWithID(
+		context.Background(), injectedID, "file2", uploadOpts,
+	)
+	require.NoError(mt, err, "OpenUploadStreamWithID error: %v", err)
+
+	_, err = uploadStream.Write([]byte{1, 2, 3, 4})
+	require.NoError(mt, err, "Write error: %v", err)
+	err = uploadStream.Abort()
+	require.NoError(mt, err, "Abort error: %v", err)
+
+	var downloadBuffer bytes.Buffer
+	_, err = bucket.DownloadToStreamByName(context.Background(), "file1", &downloadBuffer)
+	require.NoError(mt, err, "DownloadToStreamByName error: %v", err)
+	require.Equal(mt, file1Bytes, downloadBuffer.Bytes(),
+		"expected bytes %s, got %s", file1Bytes, downloadBuffer.Bytes())
+
+	_, err = bucket.DownloadToStreamByName(context.Background(), "file2", &bytes.Buffer{})
+	require.ErrorIs(mt, err, mongo.ErrFileNotFound)
 }
 
 func assertGridFSCollectionState(mt *mtest.T, coll *mongo.Collection, expectedName string, expectedNumDocuments int64) {

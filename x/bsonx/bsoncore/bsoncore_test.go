@@ -16,6 +16,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 
 	"github.com/pritunl/mongo-go-driver/v2/internal/assert"
+	"github.com/pritunl/mongo-go-driver/v2/internal/require"
 )
 
 func compareErrors(err1, err2 error) bool {
@@ -91,7 +92,8 @@ func TestAppend(t *testing.T) {
 			"AppendStringElement",
 			AppendStringElement,
 			[]any{make([]byte, 0), "foobar", "barbaz"},
-			[]byte{byte(TypeString),
+			[]byte{
+				byte(TypeString),
 				'f', 'o', 'o', 'b', 'a', 'r', 0x00,
 				0x07, 0x00, 0x00, 0x00, 'b', 'a', 'r', 'b', 'a', 'z', 0x00,
 			},
@@ -106,7 +108,8 @@ func TestAppend(t *testing.T) {
 			"AppendDocumentElement",
 			AppendDocumentElement,
 			[]any{make([]byte, 0), "foobar", []byte{0x05, 0x00, 0x00, 0x00, 0x00}},
-			[]byte{byte(TypeEmbeddedDocument),
+			[]byte{
+				byte(TypeEmbeddedDocument),
 				'f', 'o', 'o', 'b', 'a', 'r', 0x00,
 				0x05, 0x00, 0x00, 0x00, 0x00,
 			},
@@ -121,7 +124,8 @@ func TestAppend(t *testing.T) {
 			"AppendArrayElement",
 			AppendArrayElement,
 			[]any{make([]byte, 0), "foobar", []byte{0x05, 0x00, 0x00, 0x00, 0x00}},
-			[]byte{byte(TypeArray),
+			[]byte{
+				byte(TypeArray),
 				'f', 'o', 'o', 'b', 'a', 'r', 0x00,
 				0x05, 0x00, 0x00, 0x00, 0x00,
 			},
@@ -141,7 +145,8 @@ func TestAppend(t *testing.T) {
 			"BuildArrayElement",
 			BuildArrayElement,
 			[]any{make([]byte, 0), "foobar", Value{Type: TypeDouble, Data: AppendDouble(nil, 3.14159)}},
-			[]byte{byte(TypeArray),
+			[]byte{
+				byte(TypeArray),
 				'f', 'o', 'o', 'b', 'a', 'r', 0x00,
 				0x10, 0x00, 0x00, 0x00,
 				byte(TypeDouble), '0', 0x00,
@@ -159,7 +164,8 @@ func TestAppend(t *testing.T) {
 			"AppendBinaryElement Subtype 2",
 			AppendBinaryElement,
 			[]any{make([]byte, 0), "foobar", byte(0x02), []byte{0x01, 0x02, 0x03}},
-			[]byte{byte(TypeBinary),
+			[]byte{
+				byte(TypeBinary),
 				'f', 'o', 'o', 'b', 'a', 'r', 0x00,
 				0x07, 0x00, 0x00, 0x00,
 				0x02,
@@ -176,7 +182,8 @@ func TestAppend(t *testing.T) {
 			"AppendBinaryElement",
 			AppendBinaryElement,
 			[]any{make([]byte, 0), "foobar", byte(0xFF), []byte{0x01, 0x02, 0x03}},
-			[]byte{byte(TypeBinary),
+			[]byte{
+				byte(TypeBinary),
 				'f', 'o', 'o', 'b', 'a', 'r', 0x00,
 				0x03, 0x00, 0x00, 0x00,
 				0xFF,
@@ -205,7 +212,8 @@ func TestAppend(t *testing.T) {
 				make([]byte, 0), "foobar",
 				[12]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C},
 			},
-			[]byte{byte(TypeObjectID),
+			[]byte{
+				byte(TypeObjectID),
 				'f', 'o', 'o', 'b', 'a', 'r', 0x00,
 				0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C,
 			},
@@ -256,7 +264,8 @@ func TestAppend(t *testing.T) {
 			"AppendRegexElement",
 			AppendRegexElement,
 			[]any{make([]byte, 0), "foobar", "bar", "baz"},
-			[]byte{byte(TypeRegex),
+			[]byte{
+				byte(TypeRegex),
 				'f', 'o', 'o', 'b', 'a', 'r', 0x00,
 				'b', 'a', 'r', 0x00, 'b', 'a', 'z', 0x00,
 			},
@@ -282,7 +291,8 @@ func TestAppend(t *testing.T) {
 				"barbaz",
 				[12]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C},
 			},
-			[]byte{byte(TypeDBPointer),
+			[]byte{
+				byte(TypeDBPointer),
 				'f', 'o', 'o', 'b', 'a', 'r', 0x00,
 				0x07, 0x00, 0x00, 0x00, 'b', 'a', 'r', 'b', 'a', 'z', 0x00,
 				0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C,
@@ -298,7 +308,8 @@ func TestAppend(t *testing.T) {
 			"AppendJavaScriptElement",
 			AppendJavaScriptElement,
 			[]any{make([]byte, 0), "foobar", "barbaz"},
-			[]byte{byte(TypeJavaScript),
+			[]byte{
+				byte(TypeJavaScript),
 				'f', 'o', 'o', 'b', 'a', 'r', 0x00,
 				0x07, 0x00, 0x00, 0x00, 'b', 'a', 'r', 'b', 'a', 'z', 0x00,
 			},
@@ -313,7 +324,8 @@ func TestAppend(t *testing.T) {
 			"AppendSymbolElement",
 			AppendSymbolElement,
 			[]any{make([]byte, 0), "foobar", "barbaz"},
-			[]byte{byte(TypeSymbol),
+			[]byte{
+				byte(TypeSymbol),
 				'f', 'o', 'o', 'b', 'a', 'r', 0x00,
 				0x07, 0x00, 0x00, 0x00, 'b', 'a', 'r', 'b', 'a', 'z', 0x00,
 			},
@@ -322,7 +334,8 @@ func TestAppend(t *testing.T) {
 			"AppendCodeWithScope",
 			AppendCodeWithScope,
 			[]any{[]byte{0x05, 0x00, 0x00, 0x00, 0x00}, "foobar", []byte{0x05, 0x00, 0x00, 0x00, 0x00}},
-			[]byte{0x05, 0x00, 0x00, 0x00, 0x00,
+			[]byte{
+				0x05, 0x00, 0x00, 0x00, 0x00,
 				0x14, 0x00, 0x00, 0x00,
 				0x07, 0x00, 0x00, 0x00, 'f', 'o', 'o', 'b', 'a', 'r', 0x00,
 				0x05, 0x00, 0x00, 0x00, 0x00,
@@ -332,7 +345,8 @@ func TestAppend(t *testing.T) {
 			"AppendCodeWithScopeElement",
 			AppendCodeWithScopeElement,
 			[]any{make([]byte, 0), "foobar", "barbaz", []byte{0x05, 0x00, 0x00, 0x00, 0x00}},
-			[]byte{byte(TypeCodeWithScope),
+			[]byte{
+				byte(TypeCodeWithScope),
 				'f', 'o', 'o', 'b', 'a', 'r', 0x00,
 				0x14, 0x00, 0x00, 0x00,
 				0x07, 0x00, 0x00, 0x00, 'b', 'a', 'r', 'b', 'a', 'z', 0x00,
@@ -583,7 +597,8 @@ func TestRead(t *testing.T) {
 			[]byte{0x0F, 0x00, 0x00, 0x00, 0x02, 0x0F, 0x00, 0x00, 0x00, 0x01, 0x02},
 			[]any{
 				byte(0), []byte(nil),
-				[]byte{0x0F, 0x00, 0x00, 0x00, 0x02, 0x0F, 0x00, 0x00, 0x00, 0x01, 0x02}, false,
+				[]byte{0x0F, 0x00, 0x00, 0x00, 0x02, 0x0F, 0x00, 0x00, 0x00, 0x01, 0x02},
+				false,
 			},
 		},
 		{
@@ -610,7 +625,8 @@ func TestRead(t *testing.T) {
 			[]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C},
 			[]any{
 				[12]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C},
-				[]byte{}, true,
+				[]byte{},
+				true,
 			},
 		},
 		{
@@ -675,8 +691,10 @@ func TestRead(t *testing.T) {
 				0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C,
 			},
 			[]any{
-				"foo", [12]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C},
-				[]byte{}, true,
+				"foo",
+				[12]byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C},
+				[]byte{},
+				true,
 			},
 		},
 		{
@@ -754,8 +772,10 @@ func TestRead(t *testing.T) {
 				0x0A, 0x00, 0x00, 0x00, 0x0A, 'f', 'o', 'o', 0x00, 0x00,
 			},
 			[]any{
-				"foobar", []byte{0x0A, 0x00, 0x00, 0x00, 0x0A, 'f', 'o', 'o', 0x00, 0x00},
-				[]byte{}, true,
+				"foobar",
+				[]byte{0x0A, 0x00, 0x00, 0x00, 0x0A, 'f', 'o', 'o', 0x00, 0x00},
+				[]byte{},
+				true,
 			},
 		},
 		{
@@ -951,5 +971,97 @@ func TestInvalidBytes(t *testing.T) {
 		_, src, ok := readLengthBytes([]byte{0x01, 0x00, 0x00, 0x00})
 		assert.False(t, ok, "expected not ok response for invalid length read")
 		assert.Equal(t, 4, len(src), "expected src to contain the size parameter still")
+	})
+}
+
+func TestValueLengthOverflow(t *testing.T) {
+	// maxInt32 is a length field holding math.MaxInt32. Adding any type's fixed
+	// overhead to it wraps int32 negative.
+	maxInt32 := []byte{0xff, 0xff, 0xff, 0x7f}
+
+	tests := []struct {
+		name       string
+		t          Type
+		src        []byte
+		wantOK     bool
+		wantLength int32
+	}{
+		{
+			name:   "binary overflows",
+			t:      TypeBinary,
+			src:    maxInt32,
+			wantOK: false,
+		},
+		{
+			name:   "string overflows",
+			t:      TypeString,
+			src:    maxInt32,
+			wantOK: false,
+		},
+		{
+			name:   "javascript overflows",
+			t:      TypeJavaScript,
+			src:    maxInt32,
+			wantOK: false,
+		},
+		{
+			name:   "symbol overflows",
+			t:      TypeSymbol,
+			src:    maxInt32,
+			wantOK: false,
+		},
+		{
+			name:   "dbpointer overflows",
+			t:      TypeDBPointer,
+			src:    maxInt32,
+			wantOK: false,
+		},
+		{
+			// math.MaxInt32-5 plus binary's five bytes of overhead is exactly
+			// math.MaxInt32, so it must not be rejected as an overflow. Lengths
+			// that fit are still caught downstream by the len(src) checks in
+			// readValue and ReadElement.
+			name:       "binary at the largest length that does not overflow",
+			t:          TypeBinary,
+			src:        []byte{0xfa, 0xff, 0xff, 0x7f},
+			wantOK:     true,
+			wantLength: math.MaxInt32,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			length, ok := valueLength(test.src, test.t)
+			require.Equal(t, test.wantOK, ok, "expected valueLength to report ok=%v", test.wantOK)
+			if test.wantOK {
+				require.Equal(t, test.wantLength, length, "expected length %d", test.wantLength)
+			}
+		})
+	}
+}
+
+// TestValueLengthOverflowNoPanic asserts that an overflowing length is reported
+// as an error at the exported boundaries rather than panicking. A negative
+// length slips past the len(src) checks in readValue and ReadElement, so before
+// valueLength rejected it these calls panicked on a negative slice bound.
+func TestValueLengthOverflowNoPanic(t *testing.T) {
+	t.Run("binary element in a document", func(t *testing.T) {
+		doc := Document{
+			0x0d, 0x00, 0x00, 0x00, // document length = 13
+			0x05,       // type = binary
+			0x61, 0x00, // key "a"
+			0xff, 0xff, 0xff, 0x7f, // payload length = math.MaxInt32
+			0x00, // subtype
+			0x00, // document terminator
+		}
+		require.Error(t, doc.Validate(), "expected an error validating an overflowing element length")
+
+		_, err := doc.Elements()
+		require.Error(t, err, "expected an error reading elements with an overflowing element length")
+	})
+
+	t.Run("string value", func(t *testing.T) {
+		v := Value{Type: TypeString, Data: []byte{0xff, 0xff, 0xff, 0x7f}}
+		require.Error(t, v.Validate(), "expected an error validating an overflowing string length")
 	})
 }

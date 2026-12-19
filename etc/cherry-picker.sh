@@ -18,7 +18,7 @@ if [ -z "$AUTH_TOKEN" ]; then
 else
     echo "$AUTH_TOKEN" > mytoken.txt
     gh auth login --with-token < mytoken.txt
-    git clone https://github.com/pritunl/mongo-go-driver.git $dirname
+    git clone https://github.com/mongodb/mongo-go-driver.git $dirname
 fi
 
 cd $dirname

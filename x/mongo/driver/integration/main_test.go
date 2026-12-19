@@ -17,18 +17,22 @@ import (
 	"github.com/pritunl/mongo-go-driver/v2/internal/integtest"
 	"github.com/pritunl/mongo-go-driver/v2/internal/require"
 	"github.com/pritunl/mongo-go-driver/v2/internal/serverselector"
+	"github.com/pritunl/mongo-go-driver/v2/mongo"
+	"github.com/pritunl/mongo-go-driver/v2/mongo/options"
 	"github.com/pritunl/mongo-go-driver/v2/mongo/writeconcern"
 	"github.com/pritunl/mongo-go-driver/v2/x/bsonx/bsoncore"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/auth"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/connstring"
-	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/operation"
+	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/description"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/topology"
 )
 
-var host *string
-var connectionString *connstring.ConnString
-var dbName string
+var (
+	host             *string
+	connectionString *connstring.ConnString
+	dbName           string
+)
 
 func TestMain(m *testing.M) {
 	flag.Parse()
@@ -119,38 +123,62 @@ func addCompressorToURI(uri string) string {
 	return uri + "compressors=" + comp
 }
 
+// executeCommand runs an arbitrary command against the given deployment and
+// returns the raw server response.
+func executeCommand(
+	deployment driver.Deployment,
+	selector description.ServerSelector,
+	db string,
+	cmd bsoncore.Document,
+) (bsoncore.Document, error) {
+	var res bsoncore.Document
+	err := driver.Operation{
+		CommandFn: func(dst []byte, _ description.SelectedServer) ([]byte, error) {
+			return append(dst, cmd[4:len(cmd)-1]...), nil
+		},
+		ProcessResponseFn: func(_ context.Context, resp bsoncore.Document, _ driver.ResponseInfo) error {
+			res = resp
+			return nil
+		},
+		Database:   db,
+		Deployment: deployment,
+		Selector:   selector,
+	}.Execute(context.Background())
+	return res, err
+}
+
 // runCommand runs an arbitrary command on a given database of the target
 // server.
 func runCommand(s driver.Server, db string, cmd bsoncore.Document) error {
-	op := operation.NewCommand(cmd).
-		Database(db).
-		Deployment(driver.SingleServerDeployment{Server: s})
-	return op.Execute(context.Background())
+	_, err := executeCommand(driver.SingleServerDeployment{Server: s}, nil, db, cmd)
+	return err
 }
 
 // dropCollection drops the collection in the test cluster.
 func dropCollection(t *testing.T, dbname, colname string) {
-	err := operation.NewCommand(bsoncore.BuildDocument(nil, bsoncore.AppendStringElement(nil, "drop", colname))).
-		Database(dbname).ServerSelector(&serverselector.Write{}).Deployment(integtest.Topology(t)).
-		Execute(context.Background())
-	if de, ok := err.(driver.Error); err != nil && !(ok && de.NamespaceNotFound()) {
+	dropCmd := bsoncore.BuildDocument(nil, bsoncore.AppendStringElement(nil, "drop", colname))
+	_, err := executeCommand(integtest.Topology(t), &serverselector.Write{}, dbname, dropCmd)
+	if de, ok := err.(driver.Error); err != nil && (!ok || !de.NamespaceNotFound()) {
 		require.NoError(t, err)
 	}
 }
 
-// autoInsertDocs inserts the docs into the test cluster.
-func autoInsertDocs(t *testing.T, writeConcern *writeconcern.WriteConcern, docs ...bsoncore.Document) {
-	insertDocs(t, integtest.DBName(t), integtest.ColName(t), writeConcern, docs...)
-}
-
 // insertDocs inserts the docs into the test cluster.
 func insertDocs(t *testing.T, dbname, colname string, writeConcern *writeconcern.WriteConcern, docs ...bsoncore.Document) {
-	err := operation.NewInsert(docs...).
-		Collection(colname).
-		Database(dbname).
-		Deployment(integtest.Topology(t)).
-		ServerSelector(&serverselector.Write{}).
-		WriteConcern(writeConcern).
-		Execute(context.Background())
+	t.Helper()
+
+	// The initial call to integtest.Topology drops the database used by the
+	// tests, so we have to call it here first to prevent the existing test code
+	// from dropping the database after we've inserted data.
+	integtest.Topology(t)
+
+	client, err := mongo.Connect(options.Client().ApplyURI(connectionString.Original).SetWriteConcern(writeConcern))
+	require.NoError(t, err)
+	defer func() {
+		_ = client.Disconnect(context.Background())
+	}()
+
+	coll := client.Database(dbname).Collection(colname)
+	_, err = coll.InsertMany(context.Background(), docs)
 	require.NoError(t, err)
 }

@@ -1,11 +1,10 @@
 <p align="center"><img src="etc/assets/mongo-gopher.png" width="250"></p>
 <p align="center">
-  <a href="https://goreportcard.com/report/github.com/pritunl/mongo-go-driver/v2"><img src="https://goreportcard.com/badge/github.com/pritunl/mongo-go-driver/v2"></a>
   <a href="https://pkg.go.dev/github.com/pritunl/mongo-go-driver/v2/mongo"><img src="etc/assets/godev-mongo-blue.svg" alt="docs"></a>
   <a href="https://pkg.go.dev/github.com/pritunl/mongo-go-driver/v2/bson"><img src="etc/assets/godev-bson-blue.svg" alt="docs"></a>
   <a href="https://www.mongodb.com/docs/drivers/go/current/"><img src="etc/assets/docs-mongodb-green.svg"></a>
-  <a href="https://securityscorecards.dev/viewer/?uri=github.com/pritunl/mongo-go-driver">
-    <img src="https://api.securityscorecards.dev/projects/github.com/pritunl/mongo-go-driver/badge" alt="OpenSSF Scorecard" />
+  <a href="https://securityscorecards.dev/viewer/?uri=github.com/mongodb/mongo-go-driver">
+    <img src="https://api.securityscorecards.dev/projects/github.com/mongodb/mongo-go-driver/badge" alt="OpenSSF Scorecard" />
   </a>
 </p>
 
@@ -18,28 +17,22 @@ See the following resources to learn more about upgrading from version 1.x to 2.
 - [v2.0 Migration Guide](docs/migration-2.0.md)
 - [v2.0 What's New](https://www.mongodb.com/docs/drivers/go/upcoming/whats-new/#what-s-new-in-2.0)
 
-The MongoDB Go driver follows [semantic versioning](https://semver.org/) for its releases.
+The MongoDB Go Driver follows [semantic versioning](https://semver.org/) for its releases.
 
 ## Requirements
 
-- Go 1.19 or higher. We aim to support the latest versions of Go.
-- Go 1.23 or higher is required to run the driver test suite.
-- MongoDB 4.0 and higher.
+- Go 1.25 or higher. The Go Driver supports the last two Go minor versions.
+- Go 1.26 or higher is required to run the driver test suite.
+- MongoDB 4.4 and higher.
 
 ## Installation
 
-The recommended way to get started using the MongoDB Go driver is by using Go modules to install the dependency in
+The recommended way to get started using the MongoDB Go Driver is by using Go modules to install the dependency in
 your project. This can be done either by importing packages from `github.com/pritunl/mongo-go-driver` and having the build
 step install the dependency or by explicitly running
 
 ```bash
 go get github.com/pritunl/mongo-go-driver/v2/mongo
-```
-
-When using a version of Go that does not support modules, the driver can be installed using `dep` by running
-
-```bash
-dep ensure -add "github.com/pritunl/mongo-go-driver/v2/mongo"
 ```
 
 ## Usage
@@ -63,7 +56,7 @@ Make sure to defer a call to `Disconnect` after instantiating your client:
 
 ```go
 defer func() {
-    if err = client.Disconnect(ctx); err != nil {
+    if err := client.Disconnect(ctx); err != nil {
         panic(err)
     }
 }()
@@ -75,7 +68,7 @@ Calling `Connect` does not block for server discovery. If you wish to know if a 
 use the `Ping` method:
 
 ```go
-ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 defer cancel()
 
 _ = client.Ping(ctx, readpref.Primary())
@@ -90,7 +83,7 @@ collection := client.Database("testing").Collection("numbers")
 The `Collection` instance can then be used to insert documents:
 
 ```go
-ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 defer cancel()
 
 res, _ := collection.InsertOne(ctx, bson.D{{"name", "pi"}, {"value", 3.14159}})
@@ -117,7 +110,7 @@ import (
 Several query methods return a cursor, which can be used like this:
 
 ```go
-ctx, cancel = context.WithTimeout(context.Background(), 30*time.Second)
+ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 defer cancel()
 
 cur, err := collection.Find(ctx, bson.D{})
@@ -148,10 +141,10 @@ var result struct {
 }
 
 filter := bson.D{{"name", "pi"}}
-ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 defer cancel()
 
-err = collection.FindOne(ctx, filter).Decode(&result)
+err := collection.FindOne(ctx, filter).Decode(&result)
 if errors.Is(err, mongo.ErrNoDocuments) {
     // Do something when no record was found
 } else if err != nil {
@@ -191,15 +184,15 @@ If compressors are set, the Go Driver negotiates with the server to select the f
 
 Messages compress when both parties enable network compression; otherwise, messages remain uncompressed
 
-## Feedback
+## Support / Feedback
 
-For help with the driver, please post in the [MongoDB Community Forums](https://developer.mongodb.com/community/forums/tag/golang/).
+For issues with, questions about, or feedback for the Go Driver, please look into our [support channels](https://www.mongodb.com/docs/manual/support/), including [StackOverflow](https://stackoverflow.com/questions/tagged/mongodb%20go?sort=Newest).
 
-New features and bugs can be reported on jira: https://jira.mongodb.org/browse/GODRIVER
+New features and bugs can be reported on the [GODRIVER Jira project](https://jira.mongodb.org/browse/GODRIVER).
 
 ## Contribution
 
-Check out the [project page](https://jira.mongodb.org/browse/GODRIVER) for tickets that need completing. See our [contribution guidelines](docs/CONTRIBUTING.md) for details.
+Check out the [GODRIVER Jira project](https://jira.mongodb.org/browse/GODRIVER) for tickets that need completing. See our [contribution guidelines](docs/CONTRIBUTING.md) for details.
 
 ## Continuous Integration
 

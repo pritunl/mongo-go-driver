@@ -59,31 +59,36 @@ type T struct {
 
 	*testing.T
 
+	// sampledSessions is the number of sessions still checked out on a client at the moment
+	// ResetClient discarded it. It is only accessed from the test goroutine.
+	sampledSessions int
+
 	// members for only this T instance
-	createClient      *bool
-	createCollection  *bool
-	runOn             []RunOnBlock
-	mockDeployment    *drivertest.MockDeployment // nil if the test is not being run against a mock
-	mockResponses     []bson.D
-	createdColls      []*Collection // collections created in this test
-	proxyDialer       *proxyDialer
-	dbName, collName  string
-	failPointNames    []string
-	minServerVersion  string
-	maxServerVersion  string
-	validTopologies   []TopologyKind
-	auth              *bool
-	enterprise        *bool
-	dataLake          *bool
-	ssl               *bool
-	collCreateOpts    *options.CreateCollectionOptionsBuilder
-	requireAPIVersion *bool
+	createClient            *bool
+	createCollection        *bool
+	runOn                   []RunOnBlock
+	mockDeployment          *drivertest.MockDeployment // nil if the test is not being run against a mock
+	mockResponses           []bson.D
+	createdColls            []*Collection // collections created in this test
+	proxyDialer             *proxyDialer
+	dbName, collName        string
+	failPointNames          []string
+	minServerVersion        string
+	maxServerVersion        string
+	minLibmongocryptVersion string
+	maxLibmongocryptVersion string
+	validTopologies         []TopologyKind
+	auth                    *bool
+	enterprise              *bool
+	ssl                     *bool
+	collCreateOpts          *options.CreateCollectionOptionsBuilder
+	requireAPIVersion       *bool
 
 	// options copied to sub-tests
-	clientType  ClientType
-	clientOpts  *options.ClientOptions
-	collOpts    *options.CollectionOptionsBuilder
-	shareClient *bool
+	clientType               ClientType
+	clientOpts               *options.ClientOptions
+	collOpts                 *options.CollectionOptionsBuilder
+	allowFailPointsOnSharded bool
 
 	baseOpts *Options // used to create subtests
 
@@ -116,14 +121,14 @@ func newT(wrapped *testing.T, opts ...*Options) *T {
 		t.collName = t.Name()
 	}
 	if t.dbName == "" {
-		t.dbName = TestDb
+		t.dbName = TestDB
 	}
 	t.collName = sanitizeCollectionName(t.dbName, t.collName)
 
 	// create a set of base options for sub-tests
 	t.baseOpts = NewOptions().ClientOptions(t.clientOpts).CollectionOptions(t.collOpts).ClientType(t.clientType)
-	if t.shareClient != nil {
-		t.baseOpts.ShareClient(*t.shareClient)
+	if t.allowFailPointsOnSharded {
+		t.baseOpts.AllowFailPointsOnSharded()
 	}
 
 	return t
@@ -139,12 +144,6 @@ func New(wrapped *testing.T, opts ...*Options) *T {
 	}
 
 	t := newT(wrapped, opts...)
-
-	// only create a client if it needs to be shared in sub-tests
-	// otherwise, a new client will be created for each subtest
-	if t.shareClient != nil && *t.shareClient {
-		t.createTestClient()
-	}
 
 	wrapped.Cleanup(t.cleanup)
 
@@ -176,59 +175,66 @@ func (t *T) Run(name string, callback func(mt *T)) {
 	t.RunOpts(name, NewOptions(), callback)
 }
 
-// RunOpts creates a new T instance for a sub-test with the given options. If the current environment does not satisfy
-// constraints specified in the options, the new sub-test will be skipped automatically. If the test is not skipped,
-// the callback will be run with the new T instance. RunOpts creates a new collection with the given name which is
-// available to the callback through the T.Coll variable and is dropped after the callback returns.
+// Setup initializes the test client and collection for this T instance. This is
+// automatically called by RunOpts but can be called manually when using New()
+// directly.
+func (t *T) Setup() {
+	t.Cleanup(t.teardown)
+
+	// add any mock responses for this test
+	if t.clientType == Mock && len(t.mockResponses) > 0 {
+		t.AddMockResponses(t.mockResponses...)
+	}
+
+	if t.createClient == nil || *t.createClient {
+		t.createTestClient()
+	}
+
+	// create a collection for this test
+	if t.Client != nil {
+		t.createTestCollection()
+	}
+
+	// clear any events that may have happened during setup
+	t.ClearEvents()
+}
+
+// teardown cleans up test resources and asserts that all sessions and
+// connections are closed. When using New() directly, this should be called via
+// defer after Setup().
+func (t *T) teardown() {
+	if t.Client == nil {
+		return
+	}
+
+	// store number of sessions and connections checked out here but assert that
+	// they're equal to 0 after cleaning up test resources to make sure resources
+	// are always cleared.
+	sessions := t.checkedOutSessions()
+	conns := t.NumberConnectionsCheckedOut()
+
+	if t.clientType != Mock {
+		t.ClearFailPoints()
+		t.ClearCollections()
+	}
+
+	_ = t.Client.Disconnect(context.Background())
+	assert.Equal(t, 0, sessions, "%v sessions checked out", sessions)
+	assert.Equal(t, 0, conns, "%v connections checked out", conns)
+}
+
+// RunOpts creates a new T instance for a sub-test with the given options. If
+// the current environment does not satisfy constraints specified in the
+// options, the new sub-test will be skipped automatically. If the test is not
+// skipped, the callback will be run with the new T instance. RunOpts creates a
+// new collection with the given name which is available to the callback through
+// the T.Coll variable and is dropped after the callback returns.
 func (t *T) RunOpts(name string, opts *Options, callback func(mt *T)) {
 	t.T.Run(name, func(wrapped *testing.T) {
 		sub := newT(wrapped, t.baseOpts, opts)
 
-		// add any mock responses for this test
-		if sub.clientType == Mock && len(sub.mockResponses) > 0 {
-			sub.AddMockResponses(sub.mockResponses...)
-		}
+		sub.Setup()
 
-		// for shareClient, inherit the client from the parent
-		if sub.shareClient != nil && *sub.shareClient && sub.clientType == t.clientType {
-			sub.Client = t.Client
-		}
-		// only create a client if not already set
-		if sub.Client == nil {
-			if sub.createClient == nil || *sub.createClient {
-				sub.createTestClient()
-			}
-		}
-		// create a collection for this test
-		if sub.Client != nil {
-			sub.createTestCollection()
-		}
-
-		// defer dropping all collections if the test is using a client
-		defer func() {
-			if sub.Client == nil {
-				return
-			}
-
-			// store number of sessions and connections checked out here but assert that they're equal to 0 after
-			// cleaning up test resources to make sure resources are always cleared
-			sessions := sub.Client.NumberSessionsInProgress()
-			conns := sub.NumberConnectionsCheckedOut()
-
-			if sub.clientType != Mock {
-				sub.ClearFailPoints()
-				sub.ClearCollections()
-			}
-			// only disconnect client if it's not being shared
-			if sub.shareClient == nil || !*sub.shareClient {
-				_ = sub.Client.Disconnect(context.Background())
-			}
-			assert.Equal(sub, 0, sessions, "%v sessions checked out", sessions)
-			assert.Equal(sub, 0, conns, "%v connections checked out", conns)
-		}()
-
-		// clear any events that may have happened during setup and run the test
-		sub.ClearEvents()
 		callback(sub)
 	})
 }
@@ -334,18 +340,24 @@ func (t *T) FilterFailedEvents(filter func(*event.CommandFailedEvent) bool) {
 	t.failed = newEvents
 }
 
-// GetProxiedMessages returns the messages proxied to the server by the test. If the client type is not Proxy, this
-// returns nil.
-func (t *T) GetProxiedMessages() []*ProxyMessage {
+// GetProxyCapture returns the ProxyCapture used by the test. If the client
+// type is not Proxy, this returns nil.
+func (t *T) GetProxyCapture() *ProxyCapture {
 	if t.proxyDialer == nil {
 		return nil
 	}
-	return t.proxyDialer.Messages()
+	return t.proxyDialer.proxyCapture
 }
 
 // NumberConnectionsCheckedOut returns the number of connections checked out from the test Client.
 func (t *T) NumberConnectionsCheckedOut() int {
 	return int(atomic.LoadInt64(&t.connsCheckedOut))
+}
+
+// checkedOutSessions returns the number of sessions that were never returned, including
+// sessions that were still checked out on a client discarded by ResetClient.
+func (t *T) checkedOutSessions() int {
+	return t.Client.NumberSessionsInProgress() + t.sampledSessions
 }
 
 // ClearEvents clears the existing command monitoring events.
@@ -364,7 +376,10 @@ func (t *T) ResetClient(opts *options.ClientOptions) {
 		t.clientOpts = opts
 	}
 
-	_ = t.Client.Disconnect(context.Background())
+	if t.Client != nil {
+		t.sampledSessions += t.Client.NumberSessionsInProgress()
+		_ = t.Client.Disconnect(context.Background())
+	}
 	t.createTestClient()
 	t.DB = t.Client.Database(t.dbName)
 	t.Coll = t.DB.Collection(t.collName, t.collOpts)
@@ -501,6 +516,21 @@ func (t *T) ClearCollections() {
 // SetFailPoint sets a fail point for the client associated with T. Commands to create the failpoint will appear
 // in command monitoring channels. The fail point will automatically be disabled after this test has run.
 func (t *T) SetFailPoint(fp failpoint.FailPoint) {
+	// Do not allow failpoints to be used on sharded topologies unless
+	// specifically configured to allow it.
+	//
+	// On sharded topologies, failpoints are applied to only a single mongoS. If
+	// the driver is connected to multiple mongoS instances, there's a
+	// possibility a different mongoS will be selected for a subsequent command.
+	// In that case, the failpoint is effectively ignored, leading to a test
+	// failure that is extremely difficult to diagnose.
+	//
+	// TODO(GODRIVER-3328): Remove this once we set failpoints on every mongoS
+	// in sharded topologies.
+	if testContext.topoKind == Sharded && !t.allowFailPointsOnSharded {
+		t.Fatalf("cannot use failpoints with sharded topologies unless AllowFailPointsOnSharded is set")
+	}
+
 	// ensure mode fields are int32
 	if modeMap, ok := fp.Mode.(map[string]any); ok {
 		var key string
@@ -598,7 +628,7 @@ func (t *T) createTestClient() {
 	}
 
 	// Setup command monitor
-	var customMonitor = clientOpts.Monitor
+	customMonitor := clientOpts.Monitor
 	clientOpts.SetMonitor(&event.CommandMonitor{
 		Started: func(ctx context.Context, cse *event.CommandStartedEvent) {
 			if customMonitor != nil && customMonitor.Started != nil {
@@ -700,12 +730,12 @@ func (t *T) createTestCollection() {
 
 // verifyVersionConstraints returns an error if the cluster's server version is not in the range [min, max]. Server
 // versions will only be checked if they are non-empty.
-func verifyVersionConstraints(min, max string) error {
-	if min != "" && CompareServerVersions(testContext.serverVersion, min) < 0 {
-		return fmt.Errorf("server version %q is lower than min required version %q", testContext.serverVersion, min)
+func verifyVersionConstraints(minVersion, maxVersion string) error {
+	if minVersion != "" && CompareServerVersions(testContext.serverVersion, minVersion) < 0 {
+		return fmt.Errorf("server version %q is lower than min required version %q", testContext.serverVersion, minVersion)
 	}
-	if max != "" && CompareServerVersions(testContext.serverVersion, max) > 0 {
-		return fmt.Errorf("server version %q is higher than max version %q", testContext.serverVersion, max)
+	if maxVersion != "" && CompareServerVersions(testContext.serverVersion, maxVersion) > 0 {
+		return fmt.Errorf("server version %q is higher than max version %q", testContext.serverVersion, maxVersion)
 	}
 	return nil
 }
@@ -795,18 +825,23 @@ func verifyRunOnBlockConstraint(rob RunOnBlock) error {
 		return err
 	}
 
-	if rob.CSFLE != nil {
-		if *rob.CSFLE && !IsCSFLEEnabled() {
-			return fmt.Errorf("runOnBlock requires CSFLE to be enabled. Build with the cse tag to enable")
-		} else if !*rob.CSFLE && IsCSFLEEnabled() {
-			return fmt.Errorf("runOnBlock requires CSFLE to be disabled. Build without the cse tag to disable")
+	if rob.CSFLEEnabled() && !IsCSFLEEnabled() {
+		return fmt.Errorf("runOnBlock requires CSFLE to be enabled. Build with the cse tag to enable")
+	}
+	if rob.CSFLEDisabled() && IsCSFLEEnabled() {
+		return fmt.Errorf("runOnBlock requires CSFLE to be disabled. Build without the cse tag to disable")
+	}
+	if rob.CSFLEEnabled() {
+		if err := verifyVersionConstraints("4.2", ""); err != nil {
+			return err
 		}
-		if *rob.CSFLE {
-			if err := verifyVersionConstraints("4.2", ""); err != nil {
+		if rob.CSFLE.Options != nil {
+			if err := verifyLibmongocryptVersionConstraints(rob.CSFLE.Options.MinVer, ""); err != nil {
 				return err
 			}
 		}
 	}
+
 	return nil
 }
 
@@ -814,6 +849,9 @@ func verifyRunOnBlockConstraint(rob RunOnBlock) error {
 func (t *T) verifyConstraints() error {
 	// Check constraints not specified as runOn blocks
 	if err := verifyVersionConstraints(t.minServerVersion, t.maxServerVersion); err != nil {
+		return err
+	}
+	if err := verifyLibmongocryptVersionConstraints(t.minLibmongocryptVersion, t.maxLibmongocryptVersion); err != nil {
 		return err
 	}
 	if err := verifyTopologyConstraints(t.validTopologies); err != nil {
@@ -828,10 +866,6 @@ func (t *T) verifyConstraints() error {
 	if t.enterprise != nil && *t.enterprise != testContext.enterpriseServer {
 		return fmt.Errorf("test requires enterprise value: %v, cluster enterprise value: %v", *t.enterprise,
 			testContext.enterpriseServer)
-	}
-	if t.dataLake != nil && *t.dataLake != testContext.dataLake {
-		return fmt.Errorf("test requires cluster to be data lake: %v, cluster is data lake: %v", *t.dataLake,
-			testContext.dataLake)
 	}
 	if t.requireAPIVersion != nil && *t.requireAPIVersion != testContext.requireAPIVersion {
 		return fmt.Errorf("test requires RequireAPIVersion value: %v, local RequireAPIVersion value: %v", *t.requireAPIVersion,

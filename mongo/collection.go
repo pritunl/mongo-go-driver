@@ -18,6 +18,7 @@ import (
 	"github.com/pritunl/mongo-go-driver/v2/internal/csfle"
 	"github.com/pritunl/mongo-go-driver/v2/internal/mongoutil"
 	"github.com/pritunl/mongo-go-driver/v2/internal/optionsutil"
+	"github.com/pritunl/mongo-go-driver/v2/internal/ptrutil"
 	"github.com/pritunl/mongo-go-driver/v2/internal/serverselector"
 	"github.com/pritunl/mongo-go-driver/v2/mongo/options"
 	"github.com/pritunl/mongo-go-driver/v2/mongo/readconcern"
@@ -26,7 +27,6 @@ import (
 	"github.com/pritunl/mongo-go-driver/v2/x/bsonx/bsoncore"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/description"
-	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/operation"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/session"
 )
 
@@ -53,7 +53,6 @@ type aggregateParams struct {
 	registry       *bson.Registry
 	readConcern    *readconcern.ReadConcern
 	writeConcern   *writeconcern.WriteConcern
-	retryRead      bool
 	db             string
 	col            string
 	readSelector   description.ServerSelector
@@ -135,6 +134,7 @@ func (coll *Collection) copy() *Collection {
 		readPreference: coll.readPreference,
 		readSelector:   coll.readSelector,
 		writeSelector:  coll.writeSelector,
+		bsonOpts:       coll.bsonOpts,
 		registry:       coll.registry,
 	}
 }
@@ -161,6 +161,10 @@ func (coll *Collection) Clone(opts ...options.Lister[options.CollectionOptions])
 
 	if args.Registry != nil {
 		copyColl.registry = args.Registry
+	}
+
+	if args.BSONOptions != nil {
+		copyColl.bsonOpts = args.BSONOptions
 	}
 
 	copyColl.readSelector = &serverselector.Composite{
@@ -191,8 +195,8 @@ func (coll *Collection) Database() *Database {
 //
 // The opts parameter can be used to specify options for the operation (see the options.BulkWriteOptions documentation.)
 func (coll *Collection) BulkWrite(ctx context.Context, models []WriteModel,
-	opts ...options.Lister[options.BulkWriteOptions]) (*BulkWriteResult, error) {
-
+	opts ...options.Lister[options.BulkWriteOptions],
+) (*BulkWriteResult, error) {
 	if len(models) == 0 {
 		return nil, fmt.Errorf("invalid models: %w", ErrEmptySlice)
 	}
@@ -246,10 +250,11 @@ func (coll *Collection) BulkWrite(ctx context.Context, models []WriteModel,
 		writeConcern:             wc,
 		let:                      args.Let,
 	}
-	if rawDataOpt := optionsutil.Value(args.Internal, "rawData"); rawDataOpt != nil {
-		if rawData, ok := rawDataOpt.(bool); ok {
-			op.rawData = &rawData
-		}
+	if rawData, ok := optionsutil.Value(args.Internal, "rawData").(bool); ok {
+		op.rawData = &rawData
+	}
+	if additionalCmd, ok := optionsutil.Value(args.Internal, "addCommandFields").(bson.D); ok {
+		op.additionalCmd = additionalCmd
 	}
 
 	err = op.execute(ctx)
@@ -262,7 +267,6 @@ func (coll *Collection) insert(
 	documents []any,
 	opts ...options.Lister[options.InsertManyOptions],
 ) ([]any, error) {
-
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -303,14 +307,29 @@ func (coll *Collection) insert(
 		sess = nil
 	}
 
+	maxAdaptiveRetries := coll.client.effectiveAdaptiveRetries(coll.client.retryWrites)
+
 	selector := makePinnedSelector(sess, coll.writeSelector)
 
-	op := operation.NewInsert(docs...).
-		Session(sess).WriteConcern(wc).CommandMonitor(coll.client.monitor).
-		ServerSelector(selector).ClusterClock(coll.client.clock).
-		Database(coll.db.name).Collection(coll.name).
-		Deployment(coll.client.deployment).Crypt(coll.client.cryptFLE).Ordered(true).
-		ServerAPI(coll.client.serverAPI).Timeout(coll.client.timeout).Logger(coll.client.logger).Authenticator(coll.client.authenticator)
+	op := insertOp{
+		documents:                 docs,
+		session:                   sess,
+		writeConcern:              wc,
+		monitor:                   coll.client.monitor,
+		maxAdaptiveRetries:        maxAdaptiveRetries,
+		enableOverloadRetargeting: coll.client.enableOverloadRetargeting,
+		selector:                  selector,
+		clock:                     coll.client.clock,
+		database:                  coll.db.name,
+		collection:                coll.name,
+		deployment:                coll.client.deployment,
+		crypt:                     coll.client.cryptFLE,
+		ordered:                   ptrutil.Ptr(true),
+		serverAPI:                 coll.client.serverAPI,
+		timeout:                   coll.client.timeout,
+		logger:                    coll.client.logger,
+		authenticator:             coll.client.authenticator,
+	}
 
 	args, err := mongoutil.NewOptions[options.InsertManyOptions](opts...)
 	if err != nil {
@@ -318,48 +337,79 @@ func (coll *Collection) insert(
 	}
 
 	if args.BypassDocumentValidation != nil && *args.BypassDocumentValidation {
-		op = op.BypassDocumentValidation(*args.BypassDocumentValidation)
+		op.bypassDocumentValidation = args.BypassDocumentValidation
 	}
 	if args.Comment != nil {
 		comment, err := marshalValue(args.Comment, coll.bsonOpts, coll.registry)
 		if err != nil {
 			return nil, err
 		}
-		op = op.Comment(comment)
+		op.comment = comment
 	}
 	if args.Ordered != nil {
-		op = op.Ordered(*args.Ordered)
+		op.ordered = args.Ordered
 	}
-	if rawDataOpt := optionsutil.Value(args.Internal, "rawData"); rawDataOpt != nil {
-		if rawData, ok := rawDataOpt.(bool); ok {
-			op = op.RawData(rawData)
-		}
+	if rawData, ok := optionsutil.Value(args.Internal, "rawData").(bool); ok {
+		op.rawData = &rawData
+	}
+	if additionalCmd, ok := optionsutil.Value(args.Internal, "addCommandFields").(bson.D); ok {
+		op.additionalCmd = additionalCmd
 	}
 	retry := driver.RetryNone
 	if coll.client.retryWrites {
 		retry = driver.RetryOncePerCommand
 	}
-	op = op.Retry(retry)
+	op.retry = &retry
 
-	err = op.Execute(ctx)
+	err = op.execute(ctx)
 	var wce driver.WriteCommandError
 	if !errors.As(err, &wce) {
 		return result, err
 	}
 
-	// remove the ids that had writeErrors from result
-	for i, we := range wce.WriteErrors {
-		// i indexes have been removed before the current error, so the index is we.Index-i
-		idIndex := int(we.Index) - i
-		// if the insert is ordered, nothing after the error was inserted
-		if args.Ordered == nil || *args.Ordered {
-			result = result[:idIndex]
-			break
-		}
-		result = append(result[:idIndex], result[idIndex+1:]...)
-	}
+	ordered := args.Ordered == nil || *args.Ordered
+	result = keepInsertedIDs(result, wce.WriteErrors, ordered)
 
 	return result, err
+}
+
+// keepInsertedIDs returns the subset of result whose corresponding documents
+// were not rejected by the server. Each WriteError.Index refers to the
+// positional index of the document in the original insert request, which is
+// also the index space of result.
+//
+// writeErrors is not required to be sorted by Index: the server does not
+// guarantee that write errors for an unordered bulk write are returned in
+// ascending Index order, and assuming otherwise previously caused
+// out-of-range slice panics (GODRIVER-4096). Neither result nor writeErrors
+// is modified.
+func keepInsertedIDs(result []any, writeErrors driver.WriteErrors, ordered bool) []any {
+	// If there are no write errors, then every document was inserted.
+	if len(writeErrors) == 0 {
+		return result
+	}
+
+	failed := make(map[int]bool, len(writeErrors))
+	for _, writeError := range writeErrors {
+		failed[int(writeError.Index)] = true
+	}
+
+	kept := result[:0:0]
+	for idx, id := range result {
+		if failed[idx] {
+			// The server stops an ordered insert at the first document that
+			// fails, so nothing at or after that index was inserted.
+			if ordered {
+				break
+			}
+
+			continue
+		}
+
+		kept = append(kept, id)
+	}
+
+	return kept
 }
 
 // InsertOne executes an insert command to insert a single document into the collection.
@@ -372,8 +422,8 @@ func (coll *Collection) insert(
 //
 // For more information about the command, see https://www.mongodb.com/docs/manual/reference/command/insert/.
 func (coll *Collection) InsertOne(ctx context.Context, document any,
-	opts ...options.Lister[options.InsertOneOptions]) (*InsertOneResult, error) {
-
+	opts ...options.Lister[options.InsertOneOptions],
+) (*InsertOneResult, error) {
 	args, err := mongoutil.NewOptions(opts...)
 	if err != nil {
 		return nil, err
@@ -386,13 +436,10 @@ func (coll *Collection) InsertOne(ctx context.Context, document any,
 	if args.Comment != nil {
 		imOpts.SetComment(args.Comment)
 	}
-	if rawDataOpt := optionsutil.Value(args.Internal, "rawData"); rawDataOpt != nil {
-		imOpts.Opts = append(imOpts.Opts, func(opts *options.InsertManyOptions) error {
-			optionsutil.WithValue(opts.Internal, "rawData", rawDataOpt)
-
-			return nil
-		})
-	}
+	imOpts.Opts = append(imOpts.Opts, func(opts *options.InsertManyOptions) error {
+		opts.Internal = args.Internal
+		return nil
+	})
 	res, err := coll.insert(ctx, []any{document}, imOpts)
 
 	rr, err := processWriteError(err)
@@ -422,7 +469,6 @@ func (coll *Collection) InsertMany(
 	documents any,
 	opts ...options.Lister[options.InsertManyOptions],
 ) (*InsertManyResult, error) {
-
 	dv := reflect.ValueOf(documents)
 	if dv.Kind() != reflect.Slice {
 		return nil, fmt.Errorf("invalid documents: %w", ErrNotSlice)
@@ -474,7 +520,6 @@ func (coll *Collection) delete(
 	expectedRr returnResult,
 	args *options.DeleteManyOptions,
 ) (*DeleteResult, error) {
-
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -503,6 +548,14 @@ func (coll *Collection) delete(
 		sess = nil
 	}
 
+	// deleteMany cannot be retried
+	retryMode := driver.RetryNone
+	if deleteOne && coll.client.retryWrites {
+		retryMode = driver.RetryOncePerCommand
+	}
+
+	maxAdaptiveRetries := coll.client.effectiveAdaptiveRetries(coll.client.retryWrites)
+
 	selector := makePinnedSelector(sess, coll.writeSelector)
 
 	var limit int32
@@ -529,47 +582,58 @@ func (coll *Collection) delete(
 	}
 	doc, _ = bsoncore.AppendDocumentEnd(doc, didx)
 
-	op := operation.NewDelete(doc).
-		Session(sess).WriteConcern(wc).CommandMonitor(coll.client.monitor).
-		ServerSelector(selector).ClusterClock(coll.client.clock).
-		Database(coll.db.name).Collection(coll.name).
-		Deployment(coll.client.deployment).Crypt(coll.client.cryptFLE).Ordered(true).
-		ServerAPI(coll.client.serverAPI).Timeout(coll.client.timeout).Logger(coll.client.logger).Authenticator(coll.client.authenticator)
+	ordered := true
+	op := &deleteOp{
+		deletes:                   []bsoncore.Document{doc},
+		session:                   sess,
+		writeConcern:              wc,
+		monitor:                   coll.client.monitor,
+		retry:                     &retryMode,
+		maxAdaptiveRetries:        maxAdaptiveRetries,
+		enableOverloadRetargeting: coll.client.enableOverloadRetargeting,
+		selector:                  selector,
+		clock:                     coll.client.clock,
+		database:                  coll.db.name,
+		collection:                coll.name,
+		deployment:                coll.client.deployment,
+		crypt:                     coll.client.cryptFLE,
+		ordered:                   &ordered,
+		serverAPI:                 coll.client.serverAPI,
+		timeout:                   coll.client.timeout,
+		logger:                    coll.client.logger,
+		authenticator:             coll.client.authenticator,
+	}
 	if args.Comment != nil {
 		comment, err := marshalValue(args.Comment, coll.bsonOpts, coll.registry)
 		if err != nil {
 			return nil, err
 		}
-		op = op.Comment(comment)
+		op.comment = comment
 	}
 	if args.Hint != nil {
-		op = op.Hint(true)
+		hint := true
+		op.hint = &hint
 	}
 	if args.Let != nil {
 		let, err := marshal(args.Let, coll.bsonOpts, coll.registry)
 		if err != nil {
 			return nil, err
 		}
-		op = op.Let(let)
+		op.let = let
 	}
-	if rawDataOpt := optionsutil.Value(args.Internal, "rawData"); rawDataOpt != nil {
-		if rawData, ok := rawDataOpt.(bool); ok {
-			op = op.RawData(rawData)
-		}
+	if rawData, ok := optionsutil.Value(args.Internal, "rawData").(bool); ok {
+		op.rawData = &rawData
+	}
+	if additionalCmd, ok := optionsutil.Value(args.Internal, "addCommandFields").(bson.D); ok {
+		op.additionalCmd = additionalCmd
 	}
 
-	// deleteMany cannot be retried
-	retryMode := driver.RetryNone
-	if deleteOne && coll.client.retryWrites {
-		retryMode = driver.RetryOncePerCommand
-	}
-	op = op.Retry(retryMode)
-	rr, err := processWriteError(op.Execute(ctx))
+	rr, err := processWriteError(op.execute(ctx))
 	if rr&expectedRr == 0 {
 		return nil, err
 	}
 	return &DeleteResult{
-		DeletedCount: op.Result().N,
+		DeletedCount: op.result().N,
 		Acknowledged: rr.isAcknowledged(),
 	}, err
 }
@@ -637,7 +701,6 @@ func (coll *Collection) updateOrReplace(
 	sort any,
 	args *options.UpdateManyOptions,
 ) (*UpdateResult, error) {
-
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -678,52 +741,72 @@ func (coll *Collection) updateOrReplace(
 		sess = nil
 	}
 
+	retry := driver.RetryNone
+	// retryable writes are only enabled updateOne/replaceOne operations
+	if !multi && coll.client.retryWrites {
+		retry = driver.RetryOncePerCommand
+	}
+
+	maxAdaptiveRetries := coll.client.effectiveAdaptiveRetries(coll.client.retryWrites)
+
 	selector := makePinnedSelector(sess, coll.writeSelector)
 
-	op := operation.NewUpdate(updateDoc).
-		Session(sess).WriteConcern(wc).CommandMonitor(coll.client.monitor).
-		ServerSelector(selector).ClusterClock(coll.client.clock).
-		Database(coll.db.name).Collection(coll.name).
-		Deployment(coll.client.deployment).Crypt(coll.client.cryptFLE).Hint(args.Hint != nil).
-		ArrayFilters(args.ArrayFilters != nil).Ordered(true).ServerAPI(coll.client.serverAPI).
-		Timeout(coll.client.timeout).Logger(coll.client.logger).Authenticator(coll.client.authenticator)
+	ordered := true
+	hint := args.Hint != nil
+	arrayFilters := args.ArrayFilters != nil
+	op := updateOp{
+		updates:                   []bsoncore.Document{updateDoc},
+		session:                   sess,
+		writeConcern:              wc,
+		monitor:                   coll.client.monitor,
+		retry:                     &retry,
+		maxAdaptiveRetries:        maxAdaptiveRetries,
+		enableOverloadRetargeting: coll.client.enableOverloadRetargeting,
+		selector:                  selector,
+		clock:                     coll.client.clock,
+		database:                  coll.db.name,
+		collection:                coll.name,
+		deployment:                coll.client.deployment,
+		crypt:                     coll.client.cryptFLE,
+		serverAPI:                 coll.client.serverAPI,
+		timeout:                   coll.client.timeout,
+		logger:                    coll.client.logger,
+		authenticator:             coll.client.authenticator,
+		ordered:                   &ordered,
+		hint:                      &hint,
+		arrayFilters:              &arrayFilters,
+	}
 	if args.Let != nil {
 		let, err := marshal(args.Let, coll.bsonOpts, coll.registry)
 		if err != nil {
 			return nil, err
 		}
-		op = op.Let(let)
+		op.let = let
 	}
-
 	if args.BypassDocumentValidation != nil && *args.BypassDocumentValidation {
-		op = op.BypassDocumentValidation(*args.BypassDocumentValidation)
+		op.bypassDocumentValidation = args.BypassDocumentValidation
 	}
 	if args.Comment != nil {
 		comment, err := marshalValue(args.Comment, coll.bsonOpts, coll.registry)
 		if err != nil {
 			return nil, err
 		}
-		op = op.Comment(comment)
+		op.comment = comment
 	}
-	if rawDataOpt := optionsutil.Value(args.Internal, "rawData"); rawDataOpt != nil {
-		if rawData, ok := rawDataOpt.(bool); ok {
-			op = op.RawData(rawData)
-		}
+	if rawData, ok := optionsutil.Value(args.Internal, "rawData").(bool); ok {
+		op.rawData = &rawData
 	}
-	retry := driver.RetryNone
-	// retryable writes are only enabled updateOne/replaceOne operations
-	if !multi && coll.client.retryWrites {
-		retry = driver.RetryOncePerCommand
+	if additionalCmd, ok := optionsutil.Value(args.Internal, "addCommandFields").(bson.D); ok {
+		op.additionalCmd = additionalCmd
 	}
-	op = op.Retry(retry)
-	err = op.Execute(ctx)
+	err = op.execute(ctx)
 
 	rr, err := processWriteError(err)
 	if rr&expectedRr == 0 {
 		return nil, err
 	}
 
-	opRes := op.Result()
+	opRes := op.result()
 	res := &UpdateResult{
 		MatchedCount:  opRes.N,
 		ModifiedCount: opRes.NModified,
@@ -739,7 +822,10 @@ func (coll *Collection) updateOrReplace(
 }
 
 // UpdateByID executes an update command to update the document whose _id value matches the provided ID in the collection.
-// This is equivalent to running UpdateOne(ctx, bson.D{{"_id", id}}, update, opts...).
+// This is equivalent to running UpdateOne(ctx, bson.D{{"_id", id}}, update, opts...), where id is used as-is in the
+// filter. If id is a document containing query operators (e.g. {$gt: ...}), it is evaluated as a query rather than
+// matched as a literal _id. When id is derived from untrusted input, applications should validate it or use a
+// non-document type (e.g. bson.ObjectID or string).
 //
 // The id parameter is the _id of the document to be updated. It cannot be nil. If the ID does not match any documents,
 // the operation will succeed and an UpdateResult with a MatchedCount of 0 will be returned.
@@ -925,7 +1011,6 @@ func (coll *Collection) Aggregate(
 		readConcern:    coll.readConcern,
 		writeConcern:   coll.writeConcern,
 		bsonOpts:       coll.bsonOpts,
-		retryRead:      coll.client.retryReads,
 		db:             coll.db.name,
 		col:            coll.name,
 		readSelector:   coll.readSelector,
@@ -957,6 +1042,7 @@ func aggregate(a aggregateParams, opts ...options.Lister[options.AggregateOption
 	if sess == nil && a.client.sessionPool != nil {
 		sess = session.NewImplicitClientSession(a.client.sessionPool, a.client.id)
 	}
+
 	if err = a.client.validSession(sess); err != nil {
 		return nil, err
 	}
@@ -975,6 +1061,14 @@ func aggregate(a aggregateParams, opts ...options.Lister[options.AggregateOption
 		sess = nil
 	}
 
+	retryReads := a.client.retryReads && !hasOutputStage
+	retryWrites := a.client.retryWrites && hasOutputStage
+
+	retry := driver.RetryNone
+	if retryReads {
+		retry = driver.RetryOncePerCommand
+	}
+
 	selector := makeReadPrefSelector(sess, a.readSelector, a.client.localThreshold)
 	if hasOutputStage {
 		selector = makeOutputAggregateSelector(sess, a.readPreference, a.client.localThreshold)
@@ -985,45 +1079,50 @@ func aggregate(a aggregateParams, opts ...options.Lister[options.AggregateOption
 		return nil, err
 	}
 
-	cursorOpts := a.client.createBaseCursorOptions()
+	cursorOpts := a.client.createBaseCursorOptions(retryReads || retryWrites)
 
 	cursorOpts.MarshalValueEncoderFn = newEncoderFn(a.bsonOpts, a.registry)
 
-	op := operation.NewAggregate(pipelineArr).
-		Session(sess).
-		WriteConcern(wc).
-		ReadConcern(rc).
-		ReadPreference(a.readPreference).
-		CommandMonitor(a.client.monitor).
-		ServerSelector(selector).
-		ClusterClock(a.client.clock).
-		Database(a.db).
-		Collection(a.col).
-		Deployment(a.client.deployment).
-		Crypt(a.client.cryptFLE).
-		ServerAPI(a.client.serverAPI).
-		HasOutputStage(hasOutputStage).
-		Timeout(a.client.timeout).
-		Authenticator(a.client.authenticator).
+	op := aggregateOp{
+		pipeline:                  pipelineArr,
+		session:                   sess,
+		writeConcern:              wc,
+		readConcern:               rc,
+		readPreference:            a.readPreference,
+		monitor:                   a.client.monitor,
+		retry:                     &retry,
+		maxAdaptiveRetries:        cursorOpts.MaxAdaptiveRetries,
+		enableOverloadRetargeting: cursorOpts.EnableOverloadRetargeting,
+		selector:                  selector,
+		clock:                     a.client.clock,
+		database:                  a.db,
+		collection:                a.col,
+		deployment:                a.client.deployment,
+		crypt:                     a.client.cryptFLE,
+		serverAPI:                 a.client.serverAPI,
+		hasOutputStage:            hasOutputStage,
+		timeout:                   a.client.timeout,
+		authenticator:             a.client.authenticator,
 		// Omit "maxTimeMS" from operations that return a user-managed cursor to
 		// prevent confusing "cursor not found" errors.
 		//
 		// See DRIVERS-2722 for more detail.
-		OmitMaxTimeMS(true)
+		omitMaxTimeMS: true,
+	}
 
 	if args.AllowDiskUse != nil {
-		op.AllowDiskUse(*args.AllowDiskUse)
+		op.allowDiskUse = args.AllowDiskUse
 	}
 	// ignore batchSize of 0 with $out
-	if args.BatchSize != nil && !(*args.BatchSize == 0 && hasOutputStage) {
-		op.BatchSize(*args.BatchSize)
+	if args.BatchSize != nil && (*args.BatchSize != 0 || !hasOutputStage) {
+		op.batchSize = args.BatchSize
 		cursorOpts.BatchSize = *args.BatchSize
 	}
 	if args.BypassDocumentValidation != nil && *args.BypassDocumentValidation {
-		op.BypassDocumentValidation(*args.BypassDocumentValidation)
+		op.bypassDocumentValidation = args.BypassDocumentValidation
 	}
 	if args.Collation != nil {
-		op.Collation(bsoncore.Document(toDocument(args.Collation)))
+		op.collation = bsoncore.Document(toDocument(args.Collation))
 	}
 	if args.MaxAwaitTime != nil {
 		cursorOpts.SetMaxAwaitTime(*args.MaxAwaitTime)
@@ -1034,7 +1133,7 @@ func aggregate(a aggregateParams, opts ...options.Lister[options.AggregateOption
 			return nil, err
 		}
 
-		op.Comment(comment)
+		op.comment = comment
 		cursorOpts.Comment = comment
 	}
 	if args.Hint != nil {
@@ -1045,14 +1144,14 @@ func aggregate(a aggregateParams, opts ...options.Lister[options.AggregateOption
 		if err != nil {
 			return nil, err
 		}
-		op.Hint(hintVal)
+		op.hint = hintVal
 	}
 	if args.Let != nil {
 		let, err := marshal(args.Let, a.bsonOpts, a.registry)
 		if err != nil {
 			return nil, err
 		}
-		op.Let(let)
+		op.let = let
 	}
 	if args.Custom != nil {
 		// Marshal all custom options before passing to the aggregate operation. Return
@@ -1065,21 +1164,13 @@ func aggregate(a aggregateParams, opts ...options.Lister[options.AggregateOption
 			}
 			customOptions[optionName] = optionValueBSON
 		}
-		op.CustomOptions(customOptions)
+		op.customOptions = customOptions
 	}
-	if rawDataOpt := optionsutil.Value(args.Internal, "rawData"); rawDataOpt != nil {
-		if rawData, ok := rawDataOpt.(bool); ok {
-			op = op.RawData(rawData)
-		}
+	if rawData, ok := optionsutil.Value(args.Internal, "rawData").(bool); ok {
+		op.rawData = &rawData
 	}
 
-	retry := driver.RetryNone
-	if a.retryRead && !hasOutputStage {
-		retry = driver.RetryOncePerCommand
-	}
-	op = op.Retry(retry)
-
-	err = op.Execute(a.ctx)
+	err = op.execute(a.ctx)
 	if err != nil {
 		var wce driver.WriteCommandError
 		if errors.As(err, &wce) && wce.WriteConcernError != nil {
@@ -1088,11 +1179,17 @@ func aggregate(a aggregateParams, opts ...options.Lister[options.AggregateOption
 		return nil, wrapErrors(err)
 	}
 
-	bc, err := op.Result(cursorOpts)
+	bc, err := op.result(cursorOpts)
 	if err != nil {
 		return nil, wrapErrors(err)
 	}
-	cursor, err := newCursorWithSession(bc, a.client.bsonOpts, a.registry, sess)
+	cursor, err := newCursorWithSession(bc, a.client.bsonOpts, a.registry, sess,
+
+		// The only way the server will return a tailable/awaitData cursor for an
+		// aggregate operation is for the first stage in the pipeline to
+		// be $changeStream, this is the only time maxAwaitTimeMS should be applied.
+		// For this reason, we pass the client timeout to the cursor.
+		withCursorOptionClientTimeout(a.client.timeout))
 	return cursor, wrapErrors(err)
 }
 
@@ -1105,7 +1202,8 @@ func aggregate(a aggregateParams, opts ...options.Lister[options.AggregateOption
 //
 // The opts parameter can be used to specify options for the operation (see the options.CountOptions documentation).
 func (coll *Collection) CountDocuments(ctx context.Context, filter any,
-	opts ...options.Lister[options.CountOptions]) (int64, error) {
+	opts ...options.Lister[options.CountOptions],
+) (int64, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1134,13 +1232,35 @@ func (coll *Collection) CountDocuments(ctx context.Context, filter any,
 		rc = nil
 	}
 
+	retry := driver.RetryNone
+	if coll.client.retryReads {
+		retry = driver.RetryOncePerCommand
+	}
+
+	maxAdaptiveRetries := coll.client.effectiveAdaptiveRetries(coll.client.retryReads)
+
 	selector := makeReadPrefSelector(sess, coll.readSelector, coll.client.localThreshold)
-	op := operation.NewAggregate(pipelineArr).Session(sess).ReadConcern(rc).ReadPreference(coll.readPreference).
-		CommandMonitor(coll.client.monitor).ServerSelector(selector).ClusterClock(coll.client.clock).Database(coll.db.name).
-		Collection(coll.name).Deployment(coll.client.deployment).Crypt(coll.client.cryptFLE).ServerAPI(coll.client.serverAPI).
-		Timeout(coll.client.timeout).Authenticator(coll.client.authenticator)
+	op := aggregateOp{
+		pipeline:                  pipelineArr,
+		session:                   sess,
+		readConcern:               rc,
+		readPreference:            coll.readPreference,
+		retry:                     &retry,
+		maxAdaptiveRetries:        maxAdaptiveRetries,
+		enableOverloadRetargeting: coll.client.enableOverloadRetargeting,
+		monitor:                   coll.client.monitor,
+		selector:                  selector,
+		clock:                     coll.client.clock,
+		database:                  coll.db.name,
+		collection:                coll.name,
+		deployment:                coll.client.deployment,
+		crypt:                     coll.client.cryptFLE,
+		serverAPI:                 coll.client.serverAPI,
+		timeout:                   coll.client.timeout,
+		authenticator:             coll.client.authenticator,
+	}
 	if args.Collation != nil {
-		op.Collation(bsoncore.Document(toDocument(args.Collation)))
+		op.collation = bsoncore.Document(toDocument(args.Collation))
 	}
 	if args.Comment != nil {
 		comment, err := marshalValue(args.Comment, coll.bsonOpts, coll.registry)
@@ -1148,7 +1268,7 @@ func (coll *Collection) CountDocuments(ctx context.Context, filter any,
 			return 0, err
 		}
 
-		op.Comment(comment)
+		op.comment = comment
 	}
 	if args.Hint != nil {
 		if isUnorderedMap(args.Hint) {
@@ -1158,25 +1278,21 @@ func (coll *Collection) CountDocuments(ctx context.Context, filter any,
 		if err != nil {
 			return 0, err
 		}
-		op.Hint(hintVal)
+		op.hint = hintVal
 	}
-	if rawDataOpt := optionsutil.Value(args.Internal, "rawData"); rawDataOpt != nil {
-		if rawData, ok := rawDataOpt.(bool); ok {
-			op = op.RawData(rawData)
-		}
+	if rawData, ok := optionsutil.Value(args.Internal, "rawData").(bool); ok {
+		op.rawData = &rawData
 	}
-	retry := driver.RetryNone
-	if coll.client.retryReads {
-		retry = driver.RetryOncePerCommand
+	if additionalCmd, ok := optionsutil.Value(args.Internal, "addCommandFields").(bson.D); ok {
+		op.additionalCmd = additionalCmd
 	}
-	op = op.Retry(retry)
 
-	err = op.Execute(ctx)
+	err = op.execute(ctx)
 	if err != nil {
 		return 0, wrapErrors(err)
 	}
 
-	batch := op.ResultCursorResponse().FirstBatch
+	batch := op.resultCursorResponse().FirstBatch
 	if batch == nil {
 		return 0, errors.New("invalid response from server, no 'firstBatch' field")
 	}
@@ -1232,34 +1348,49 @@ func (coll *Collection) EstimatedDocumentCount(
 		return 0, fmt.Errorf("failed to construct options from builder: %w", err)
 	}
 
+	retry := driver.RetryNone
+	if coll.client.retryReads {
+		retry = driver.RetryOncePerCommand
+	}
+
+	maxAdaptiveRetries := coll.client.effectiveAdaptiveRetries(coll.client.retryReads)
+
 	selector := makeReadPrefSelector(sess, coll.readSelector, coll.client.localThreshold)
-	op := operation.NewCount().Session(sess).ClusterClock(coll.client.clock).
-		Database(coll.db.name).Collection(coll.name).CommandMonitor(coll.client.monitor).
-		Deployment(coll.client.deployment).ReadConcern(rc).ReadPreference(coll.readPreference).
-		ServerSelector(selector).Crypt(coll.client.cryptFLE).ServerAPI(coll.client.serverAPI).
-		Timeout(coll.client.timeout).Authenticator(coll.client.authenticator)
+	op := countOp{
+		session:                   sess,
+		clock:                     coll.client.clock,
+		database:                  coll.db.name,
+		collection:                coll.name,
+		monitor:                   coll.client.monitor,
+		deployment:                coll.client.deployment,
+		readConcern:               rc,
+		readPreference:            coll.readPreference,
+		retry:                     &retry,
+		maxAdaptiveRetries:        maxAdaptiveRetries,
+		enableOverloadRetargeting: coll.client.enableOverloadRetargeting,
+		selector:                  selector,
+		crypt:                     coll.client.cryptFLE,
+		serverAPI:                 coll.client.serverAPI,
+		timeout:                   coll.client.timeout,
+		authenticator:             coll.client.authenticator,
+	}
 
 	if args.Comment != nil {
 		comment, err := marshalValue(args.Comment, coll.bsonOpts, coll.registry)
 		if err != nil {
 			return 0, err
 		}
-		op = op.Comment(comment)
+		op.comment = comment
 	}
-	if rawDataOpt := optionsutil.Value(args.Internal, "rawData"); rawDataOpt != nil {
-		if rawData, ok := rawDataOpt.(bool); ok {
-			op = op.RawData(rawData)
-		}
+	if rawData, ok := optionsutil.Value(args.Internal, "rawData").(bool); ok {
+		op.rawData = &rawData
+	}
+	if additionalCmd, ok := optionsutil.Value(args.Internal, "addCommandFields").(bson.D); ok {
+		op.additionalCmd = additionalCmd
 	}
 
-	retry := driver.RetryNone
-	if coll.client.retryReads {
-		retry = driver.RetryOncePerCommand
-	}
-	op.Retry(retry)
-
-	err = op.Execute(ctx)
-	return op.Result().N, wrapErrors(err)
+	err = op.execute(ctx)
+	return op.result().N, wrapErrors(err)
 }
 
 // Distinct executes a distinct command to find the unique values for a specified field in the collection.
@@ -1304,6 +1435,13 @@ func (coll *Collection) Distinct(
 		rc = nil
 	}
 
+	retry := driver.RetryNone
+	if coll.client.retryReads {
+		retry = driver.RetryOncePerCommand
+	}
+
+	maxAdaptiveRetries := coll.client.effectiveAdaptiveRetries(coll.client.retryReads)
+
 	selector := makeReadPrefSelector(sess, coll.readSelector, coll.client.localThreshold)
 
 	args, err := mongoutil.NewOptions[options.DistinctOptions](opts...)
@@ -1313,22 +1451,36 @@ func (coll *Collection) Distinct(
 		return &DistinctResult{err: err}
 	}
 
-	op := operation.NewDistinct(fieldName, f).
-		Session(sess).ClusterClock(coll.client.clock).
-		Database(coll.db.name).Collection(coll.name).CommandMonitor(coll.client.monitor).
-		Deployment(coll.client.deployment).ReadConcern(rc).ReadPreference(coll.readPreference).
-		ServerSelector(selector).Crypt(coll.client.cryptFLE).ServerAPI(coll.client.serverAPI).
-		Timeout(coll.client.timeout).Authenticator(coll.client.authenticator)
+	op := distinctOp{
+		key:                       &fieldName,
+		query:                     f,
+		session:                   sess,
+		clock:                     coll.client.clock,
+		database:                  coll.db.name,
+		collection:                coll.name,
+		monitor:                   coll.client.monitor,
+		deployment:                coll.client.deployment,
+		readConcern:               rc,
+		readPreference:            coll.readPreference,
+		retry:                     &retry,
+		maxAdaptiveRetries:        maxAdaptiveRetries,
+		enableOverloadRetargeting: coll.client.enableOverloadRetargeting,
+		selector:                  selector,
+		crypt:                     coll.client.cryptFLE,
+		serverAPI:                 coll.client.serverAPI,
+		timeout:                   coll.client.timeout,
+		authenticator:             coll.client.authenticator,
+	}
 
 	if args.Collation != nil {
-		op.Collation(bsoncore.Document(toDocument(args.Collation)))
+		op.collation = bsoncore.Document(toDocument(args.Collation))
 	}
 	if args.Comment != nil {
 		comment, err := marshalValue(args.Comment, coll.bsonOpts, coll.registry)
 		if err != nil {
 			return &DistinctResult{err: err}
 		}
-		op.Comment(comment)
+		op.comment = comment
 	}
 	if args.Hint != nil {
 		if isUnorderedMap(args.Hint) {
@@ -1338,27 +1490,23 @@ func (coll *Collection) Distinct(
 		if err != nil {
 			return &DistinctResult{err: err}
 		}
-		op.Hint(hint)
+		op.hint = hint
 	}
-	if rawDataOpt := optionsutil.Value(args.Internal, "rawData"); rawDataOpt != nil {
-		if rawData, ok := rawDataOpt.(bool); ok {
-			op = op.RawData(rawData)
-		}
+	if rawData, ok := optionsutil.Value(args.Internal, "rawData").(bool); ok {
+		op.rawData = &rawData
 	}
-	retry := driver.RetryNone
-	if coll.client.retryReads {
-		retry = driver.RetryOncePerCommand
+	if additionalCmd, ok := optionsutil.Value(args.Internal, "addCommandFields").(bson.D); ok {
+		op.additionalCmd = additionalCmd
 	}
-	op = op.Retry(retry)
 
-	err = op.Execute(ctx)
+	err = op.execute(ctx)
 	if err != nil {
 		return &DistinctResult{err: wrapErrors(err)}
 	}
 
-	arr, ok := op.Result().Values.ArrayOK()
+	arr, ok := op.result().Values.ArrayOK()
 	if !ok {
-		err := fmt.Errorf("response field 'values' is type array, but received BSON type %s", op.Result().Values.Type)
+		err := fmt.Errorf("response field 'values' is type array, but received BSON type %s", op.result().Values.Type)
 
 		return &DistinctResult{err: err}
 	}
@@ -1379,7 +1527,8 @@ func (coll *Collection) Distinct(
 //
 // For more information about the command, see https://www.mongodb.com/docs/manual/reference/command/find/.
 func (coll *Collection) Find(ctx context.Context, filter any,
-	opts ...options.Lister[options.FindOptions]) (*Cursor, error) {
+	opts ...options.Lister[options.FindOptions],
+) (*Cursor, error) {
 	args, err := mongoutil.NewOptions(opts...)
 	if err != nil {
 		return nil, err
@@ -1398,7 +1547,6 @@ func (coll *Collection) find(
 	omitMaxTimeMS bool,
 	args *options.FindOptions,
 ) (cur *Cursor, err error) {
-
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1429,31 +1577,50 @@ func (coll *Collection) find(
 		rc = nil
 	}
 
-	selector := makeReadPrefSelector(sess, coll.readSelector, coll.client.localThreshold)
-	op := operation.NewFind(f).
-		Session(sess).ReadConcern(rc).ReadPreference(coll.readPreference).
-		CommandMonitor(coll.client.monitor).ServerSelector(selector).
-		ClusterClock(coll.client.clock).Database(coll.db.name).Collection(coll.name).
-		Deployment(coll.client.deployment).Crypt(coll.client.cryptFLE).ServerAPI(coll.client.serverAPI).
-		Timeout(coll.client.timeout).Logger(coll.client.logger).Authenticator(coll.client.authenticator).
-		OmitMaxTimeMS(omitMaxTimeMS)
+	retry := driver.RetryNone
+	if coll.client.retryReads {
+		retry = driver.RetryOncePerCommand
+	}
 
-	cursorOpts := coll.client.createBaseCursorOptions()
+	cursorOpts := coll.client.createBaseCursorOptions(coll.client.retryReads)
+
+	selector := makeReadPrefSelector(sess, coll.readSelector, coll.client.localThreshold)
+	op := findOp{
+		filter:                    f,
+		session:                   sess,
+		readConcern:               rc,
+		readPreference:            coll.readPreference,
+		monitor:                   coll.client.monitor,
+		selector:                  selector,
+		retry:                     &retry,
+		maxAdaptiveRetries:        cursorOpts.MaxAdaptiveRetries,
+		enableOverloadRetargeting: cursorOpts.EnableOverloadRetargeting,
+		clock:                     coll.client.clock,
+		database:                  coll.db.name,
+		collection:                coll.name,
+		deployment:                coll.client.deployment,
+		crypt:                     coll.client.cryptFLE,
+		serverAPI:                 coll.client.serverAPI,
+		timeout:                   coll.client.timeout,
+		logger:                    coll.client.logger,
+		authenticator:             coll.client.authenticator,
+		omitMaxTimeMS:             omitMaxTimeMS,
+	}
 
 	cursorOpts.MarshalValueEncoderFn = newEncoderFn(coll.bsonOpts, coll.registry)
 
 	if args.AllowDiskUse != nil {
-		op.AllowDiskUse(*args.AllowDiskUse)
+		op.allowDiskUse = args.AllowDiskUse
 	}
 	if args.AllowPartialResults != nil {
-		op.AllowPartialResults(*args.AllowPartialResults)
+		op.allowPartialResults = args.AllowPartialResults
 	}
 	if args.BatchSize != nil {
 		cursorOpts.BatchSize = *args.BatchSize
-		op.BatchSize(*args.BatchSize)
+		op.batchSize = args.BatchSize
 	}
 	if args.Collation != nil {
-		op.Collation(bsoncore.Document(toDocument(args.Collation)))
+		op.collation = bsoncore.Document(toDocument(args.Collation))
 	}
 	if args.Comment != nil {
 		comment, err := marshalValue(args.Comment, coll.bsonOpts, coll.registry)
@@ -1461,16 +1628,18 @@ func (coll *Collection) find(
 			return nil, err
 		}
 
-		op.Comment(comment)
+		op.comment = comment
 		cursorOpts.Comment = comment
 	}
 	if args.CursorType != nil {
+		tailable := true
 		switch *args.CursorType {
 		case options.Tailable:
-			op.Tailable(true)
+			op.tailable = &tailable
 		case options.TailableAwait:
-			op.Tailable(true)
-			op.AwaitData(true)
+			awaitData := true
+			op.tailable = &tailable
+			op.awaitData = &awaitData
 		}
 	}
 	if args.Hint != nil {
@@ -1481,62 +1650,63 @@ func (coll *Collection) find(
 		if err != nil {
 			return nil, err
 		}
-		op.Hint(hint)
+		op.hint = hint
 	}
 	if args.Let != nil {
 		let, err := marshal(args.Let, coll.bsonOpts, coll.registry)
 		if err != nil {
 			return nil, err
 		}
-		op.Let(let)
+		op.let = let
 	}
 	if args.Limit != nil {
 		limit := *args.Limit
 		if limit < 0 {
 			limit = -1 * limit
-			op.SingleBatch(true)
+			singleBatch := true
+			op.singleBatch = &singleBatch
 		}
 		cursorOpts.Limit = int32(limit)
-		op.Limit(limit)
+		op.limit = &limit
 	}
 	if args.Max != nil {
-		max, err := marshal(args.Max, coll.bsonOpts, coll.registry)
+		maxVal, err := marshal(args.Max, coll.bsonOpts, coll.registry)
 		if err != nil {
 			return nil, err
 		}
-		op.Max(max)
+		op.max = maxVal
 	}
 	if args.MaxAwaitTime != nil {
 		cursorOpts.SetMaxAwaitTime(*args.MaxAwaitTime)
 	}
 	if args.Min != nil {
-		min, err := marshal(args.Min, coll.bsonOpts, coll.registry)
+		minVal, err := marshal(args.Min, coll.bsonOpts, coll.registry)
 		if err != nil {
 			return nil, err
 		}
-		op.Min(min)
+		op.min = minVal
 	}
 	if args.NoCursorTimeout != nil {
-		op.NoCursorTimeout(*args.NoCursorTimeout)
+		op.noCursorTimeout = args.NoCursorTimeout
 	}
 	if args.OplogReplay != nil {
-		op.OplogReplay(*args.OplogReplay)
+		op.oplogReplay = args.OplogReplay
 	}
 	if args.Projection != nil {
 		proj, err := marshal(args.Projection, coll.bsonOpts, coll.registry)
 		if err != nil {
 			return nil, err
 		}
-		op.Projection(proj)
+		op.projection = proj
 	}
 	if args.ReturnKey != nil {
-		op.ReturnKey(*args.ReturnKey)
+		op.returnKey = args.ReturnKey
 	}
 	if args.ShowRecordID != nil {
-		op.ShowRecordID(*args.ShowRecordID)
+		op.showRecordID = args.ShowRecordID
 	}
 	if args.Skip != nil {
-		op.Skip(*args.Skip)
+		op.skip = args.Skip
 	}
 	if args.Sort != nil {
 		if isUnorderedMap(args.Sort) {
@@ -1546,28 +1716,26 @@ func (coll *Collection) find(
 		if err != nil {
 			return nil, err
 		}
-		op.Sort(sort)
+		op.sort = sort
 	}
-	if rawDataOpt := optionsutil.Value(args.Internal, "rawData"); rawDataOpt != nil {
-		if rawData, ok := rawDataOpt.(bool); ok {
-			op = op.RawData(rawData)
-		}
+	if rawData, ok := optionsutil.Value(args.Internal, "rawData").(bool); ok {
+		op.rawData = &rawData
 	}
-	retry := driver.RetryNone
-	if coll.client.retryReads {
-		retry = driver.RetryOncePerCommand
+	if additionalCmd, ok := optionsutil.Value(args.Internal, "addCommandFields").(bson.D); ok {
+		op.additionalCmd = additionalCmd
 	}
-	op = op.Retry(retry)
 
-	if err = op.Execute(ctx); err != nil {
+	if err = op.execute(ctx); err != nil {
 		return nil, wrapErrors(err)
 	}
 
-	bc, err := op.Result(cursorOpts)
+	bc, err := op.result(cursorOpts)
 	if err != nil {
 		return nil, wrapErrors(err)
 	}
-	return newCursorWithSession(bc, coll.bsonOpts, coll.registry, sess)
+
+	return newCursorWithSession(bc, coll.bsonOpts, coll.registry, sess,
+		withCursorOptionClientTimeout(coll.client.timeout))
 }
 
 func newFindArgsFromFindOneArgs(args *options.FindOneOptions) *options.FindOptions {
@@ -1601,8 +1769,8 @@ func newFindArgsFromFindOneArgs(args *options.FindOneOptions) *options.FindOptio
 //
 // For more information about the command, see https://www.mongodb.com/docs/manual/reference/command/find/.
 func (coll *Collection) FindOne(ctx context.Context, filter any,
-	opts ...options.Lister[options.FindOneOptions]) *SingleResult {
-
+	opts ...options.Lister[options.FindOneOptions],
+) *SingleResult {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1621,7 +1789,7 @@ func (coll *Collection) FindOne(ctx context.Context, filter any,
 	}
 }
 
-func (coll *Collection) findAndModify(ctx context.Context, op *operation.FindAndModify) *SingleResult {
+func (coll *Collection) findAndModify(ctx context.Context, op *findAndModifyOp) *SingleResult {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1653,25 +1821,29 @@ func (coll *Collection) findAndModify(ctx context.Context, op *operation.FindAnd
 		retry = driver.RetryOnce
 	}
 
-	op = op.Session(sess).
-		WriteConcern(wc).
-		CommandMonitor(coll.client.monitor).
-		ServerSelector(selector).
-		ClusterClock(coll.client.clock).
-		Database(coll.db.name).
-		Collection(coll.name).
-		Deployment(coll.client.deployment).
-		Retry(retry).
-		Crypt(coll.client.cryptFLE)
+	maxAdaptiveRetries := coll.client.effectiveAdaptiveRetries(coll.client.retryWrites)
 
-	rr, err := processWriteError(op.Execute(ctx))
+	op.session = sess
+	op.writeConcern = wc
+	op.monitor = coll.client.monitor
+	op.selector = selector
+	op.clock = coll.client.clock
+	op.database = coll.db.name
+	op.collection = coll.name
+	op.deployment = coll.client.deployment
+	op.retry = &retry
+	op.maxAdaptiveRetries = maxAdaptiveRetries
+	op.enableOverloadRetargeting = coll.client.enableOverloadRetargeting
+	op.crypt = coll.client.cryptFLE
+
+	rr, err := processWriteError(op.execute(ctx))
 	if err != nil {
 		return &SingleResult{err: err}
 	}
 
 	return &SingleResult{
 		ctx:          ctx,
-		rdr:          bson.Raw(op.Result().Value),
+		rdr:          bson.Raw(op.result().Value),
 		bsonOpts:     coll.bsonOpts,
 		reg:          coll.registry,
 		Acknowledged: rr.isAcknowledged(),
@@ -1683,7 +1855,7 @@ func (coll *Collection) findAndModify(ctx context.Context, op *operation.FindAnd
 //
 // The filter parameter must be a document containing query operators and can be used to select the document to be
 // deleted. It cannot be nil. If the filter does not match any documents, a SingleResult with an error set to
-// ErrNoDocuments wil be returned. If the filter matches multiple documents, one will be selected from the matched set.
+// ErrNoDocuments will be returned. If the filter matches multiple documents, one will be selected from the matched set.
 //
 // The opts parameter can be used to specify options for the operation (see the options.FindOneAndDeleteOptions
 // documentation).
@@ -1692,8 +1864,8 @@ func (coll *Collection) findAndModify(ctx context.Context, op *operation.FindAnd
 func (coll *Collection) FindOneAndDelete(
 	ctx context.Context,
 	filter any,
-	opts ...options.Lister[options.FindOneAndDeleteOptions]) *SingleResult {
-
+	opts ...options.Lister[options.FindOneAndDeleteOptions],
+) *SingleResult {
 	f, err := marshal(filter, coll.bsonOpts, coll.registry)
 	if err != nil {
 		return &SingleResult{err: err}
@@ -1704,23 +1876,30 @@ func (coll *Collection) FindOneAndDelete(
 		return &SingleResult{err: fmt.Errorf("failed to construct options from builder: %w", err)}
 	}
 
-	op := operation.NewFindAndModify(f).Remove(true).ServerAPI(coll.client.serverAPI).Timeout(coll.client.timeout).Authenticator(coll.client.authenticator)
+	remove := true
+	op := &findAndModifyOp{
+		query:         f,
+		remove:        &remove,
+		serverAPI:     coll.client.serverAPI,
+		timeout:       coll.client.timeout,
+		authenticator: coll.client.authenticator,
+	}
 	if args.Collation != nil {
-		op = op.Collation(bsoncore.Document(toDocument(args.Collation)))
+		op.collation = bsoncore.Document(toDocument(args.Collation))
 	}
 	if args.Comment != nil {
 		comment, err := marshalValue(args.Comment, coll.bsonOpts, coll.registry)
 		if err != nil {
 			return &SingleResult{err: err}
 		}
-		op = op.Comment(comment)
+		op.comment = comment
 	}
 	if args.Projection != nil {
 		proj, err := marshal(args.Projection, coll.bsonOpts, coll.registry)
 		if err != nil {
 			return &SingleResult{err: err}
 		}
-		op = op.Fields(proj)
+		op.fields = proj
 	}
 	if args.Sort != nil {
 		if isUnorderedMap(args.Sort) {
@@ -1730,7 +1909,7 @@ func (coll *Collection) FindOneAndDelete(
 		if err != nil {
 			return &SingleResult{err: err}
 		}
-		op = op.Sort(sort)
+		op.sort = sort
 	}
 	if args.Hint != nil {
 		if isUnorderedMap(args.Hint) {
@@ -1740,19 +1919,20 @@ func (coll *Collection) FindOneAndDelete(
 		if err != nil {
 			return &SingleResult{err: err}
 		}
-		op = op.Hint(hint)
+		op.hint = hint
 	}
 	if args.Let != nil {
 		let, err := marshal(args.Let, coll.bsonOpts, coll.registry)
 		if err != nil {
 			return &SingleResult{err: err}
 		}
-		op = op.Let(let)
+		op.let = let
 	}
-	if rawDataOpt := optionsutil.Value(args.Internal, "rawData"); rawDataOpt != nil {
-		if rawData, ok := rawDataOpt.(bool); ok {
-			op = op.RawData(rawData)
-		}
+	if rawData, ok := optionsutil.Value(args.Internal, "rawData").(bool); ok {
+		op.rawData = &rawData
+	}
+	if additionalCmd, ok := optionsutil.Value(args.Internal, "addCommandFields").(bson.D); ok {
+		op.additionalCmd = additionalCmd
 	}
 
 	return coll.findAndModify(ctx, op)
@@ -1778,7 +1958,6 @@ func (coll *Collection) FindOneAndReplace(
 	replacement any,
 	opts ...options.Lister[options.FindOneAndReplaceOptions],
 ) *SingleResult {
-
 	f, err := marshal(filter, coll.bsonOpts, coll.registry)
 	if err != nil {
 		return &SingleResult{err: err}
@@ -1796,30 +1975,36 @@ func (coll *Collection) FindOneAndReplace(
 		return &SingleResult{err: fmt.Errorf("failed to construct options from builder: %w", err)}
 	}
 
-	op := operation.NewFindAndModify(f).Update(bsoncore.Value{Type: bsoncore.TypeEmbeddedDocument, Data: r}).
-		ServerAPI(coll.client.serverAPI).Timeout(coll.client.timeout).Authenticator(coll.client.authenticator)
+	op := &findAndModifyOp{
+		query:         f,
+		update:        bsoncore.Value{Type: bsoncore.TypeEmbeddedDocument, Data: r},
+		serverAPI:     coll.client.serverAPI,
+		timeout:       coll.client.timeout,
+		authenticator: coll.client.authenticator,
+	}
 	if args.BypassDocumentValidation != nil && *args.BypassDocumentValidation {
-		op = op.BypassDocumentValidation(*args.BypassDocumentValidation)
+		op.bypassDocumentValidation = args.BypassDocumentValidation
 	}
 	if args.Collation != nil {
-		op = op.Collation(bsoncore.Document(toDocument(args.Collation)))
+		op.collation = bsoncore.Document(toDocument(args.Collation))
 	}
 	if args.Comment != nil {
 		comment, err := marshalValue(args.Comment, coll.bsonOpts, coll.registry)
 		if err != nil {
 			return &SingleResult{err: err}
 		}
-		op = op.Comment(comment)
+		op.comment = comment
 	}
 	if args.Projection != nil {
 		proj, err := marshal(args.Projection, coll.bsonOpts, coll.registry)
 		if err != nil {
 			return &SingleResult{err: err}
 		}
-		op = op.Fields(proj)
+		op.fields = proj
 	}
 	if args.ReturnDocument != nil {
-		op = op.NewDocument(*args.ReturnDocument == options.After)
+		newDocument := *args.ReturnDocument == options.After
+		op.newDocument = &newDocument
 	}
 	if args.Sort != nil {
 		if isUnorderedMap(args.Sort) {
@@ -1829,10 +2014,10 @@ func (coll *Collection) FindOneAndReplace(
 		if err != nil {
 			return &SingleResult{err: err}
 		}
-		op = op.Sort(sort)
+		op.sort = sort
 	}
 	if args.Upsert != nil {
-		op = op.Upsert(*args.Upsert)
+		op.upsert = args.Upsert
 	}
 	if args.Hint != nil {
 		if isUnorderedMap(args.Hint) {
@@ -1842,19 +2027,20 @@ func (coll *Collection) FindOneAndReplace(
 		if err != nil {
 			return &SingleResult{err: err}
 		}
-		op = op.Hint(hint)
+		op.hint = hint
 	}
 	if args.Let != nil {
 		let, err := marshal(args.Let, coll.bsonOpts, coll.registry)
 		if err != nil {
 			return &SingleResult{err: err}
 		}
-		op = op.Let(let)
+		op.let = let
 	}
-	if rawDataOpt := optionsutil.Value(args.Internal, "rawData"); rawDataOpt != nil {
-		if rawData, ok := rawDataOpt.(bool); ok {
-			op = op.RawData(rawData)
-		}
+	if rawData, ok := optionsutil.Value(args.Internal, "rawData").(bool); ok {
+		op.rawData = &rawData
+	}
+	if additionalCmd, ok := optionsutil.Value(args.Internal, "addCommandFields").(bson.D); ok {
+		op.additionalCmd = additionalCmd
 	}
 
 	return coll.findAndModify(ctx, op)
@@ -1879,8 +2065,8 @@ func (coll *Collection) FindOneAndUpdate(
 	ctx context.Context,
 	filter any,
 	update any,
-	opts ...options.Lister[options.FindOneAndUpdateOptions]) *SingleResult {
-
+	opts ...options.Lister[options.FindOneAndUpdateOptions],
+) *SingleResult {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1895,13 +2081,18 @@ func (coll *Collection) FindOneAndUpdate(
 		return &SingleResult{err: fmt.Errorf("failed to construct options from builder: %w", err)}
 	}
 
-	op := operation.NewFindAndModify(f).ServerAPI(coll.client.serverAPI).Timeout(coll.client.timeout).Authenticator(coll.client.authenticator)
+	op := &findAndModifyOp{
+		query:         f,
+		serverAPI:     coll.client.serverAPI,
+		timeout:       coll.client.timeout,
+		authenticator: coll.client.authenticator,
+	}
 
 	u, err := marshalUpdateValue(update, coll.bsonOpts, coll.registry, true)
 	if err != nil {
 		return &SingleResult{err: err}
 	}
-	op = op.Update(u)
+	op.update = u
 
 	if args.ArrayFilters != nil {
 		af := args.ArrayFilters
@@ -1910,30 +2101,31 @@ func (coll *Collection) FindOneAndUpdate(
 		if err != nil {
 			return &SingleResult{err: err}
 		}
-		op = op.ArrayFilters(filtersDoc.Data)
+		op.arrayFilters = filtersDoc.Data
 	}
 	if args.BypassDocumentValidation != nil && *args.BypassDocumentValidation {
-		op = op.BypassDocumentValidation(*args.BypassDocumentValidation)
+		op.bypassDocumentValidation = args.BypassDocumentValidation
 	}
 	if args.Collation != nil {
-		op = op.Collation(bsoncore.Document(toDocument(args.Collation)))
+		op.collation = bsoncore.Document(toDocument(args.Collation))
 	}
 	if args.Comment != nil {
 		comment, err := marshalValue(args.Comment, coll.bsonOpts, coll.registry)
 		if err != nil {
 			return &SingleResult{err: err}
 		}
-		op = op.Comment(comment)
+		op.comment = comment
 	}
 	if args.Projection != nil {
 		proj, err := marshal(args.Projection, coll.bsonOpts, coll.registry)
 		if err != nil {
 			return &SingleResult{err: err}
 		}
-		op = op.Fields(proj)
+		op.fields = proj
 	}
 	if args.ReturnDocument != nil {
-		op = op.NewDocument(*args.ReturnDocument == options.After)
+		newDocument := *args.ReturnDocument == options.After
+		op.newDocument = &newDocument
 	}
 	if args.Sort != nil {
 		if isUnorderedMap(args.Sort) {
@@ -1943,10 +2135,10 @@ func (coll *Collection) FindOneAndUpdate(
 		if err != nil {
 			return &SingleResult{err: err}
 		}
-		op = op.Sort(sort)
+		op.sort = sort
 	}
 	if args.Upsert != nil {
-		op = op.Upsert(*args.Upsert)
+		op.upsert = args.Upsert
 	}
 	if args.Hint != nil {
 		if isUnorderedMap(args.Hint) {
@@ -1956,19 +2148,20 @@ func (coll *Collection) FindOneAndUpdate(
 		if err != nil {
 			return &SingleResult{err: err}
 		}
-		op = op.Hint(hint)
+		op.hint = hint
 	}
 	if args.Let != nil {
 		let, err := marshal(args.Let, coll.bsonOpts, coll.registry)
 		if err != nil {
 			return &SingleResult{err: err}
 		}
-		op = op.Let(let)
+		op.let = let
 	}
-	if rawDataOpt := optionsutil.Value(args.Internal, "rawData"); rawDataOpt != nil {
-		if rawData, ok := rawDataOpt.(bool); ok {
-			op = op.RawData(rawData)
-		}
+	if rawData, ok := optionsutil.Value(args.Internal, "rawData").(bool); ok {
+		op.rawData = &rawData
+	}
+	if additionalCmd, ok := optionsutil.Value(args.Internal, "addCommandFields").(bson.D); ok {
+		op.additionalCmd = additionalCmd
 	}
 
 	return coll.findAndModify(ctx, op)
@@ -1988,8 +2181,8 @@ func (coll *Collection) FindOneAndUpdate(
 // The opts parameter can be used to specify options for change stream creation (see the options.ChangeStreamOptions
 // documentation).
 func (coll *Collection) Watch(ctx context.Context, pipeline any,
-	opts ...options.Lister[options.ChangeStreamOptions]) (*ChangeStream, error) {
-
+	opts ...options.Lister[options.ChangeStreamOptions],
+) (*ChangeStream, error) {
 	csConfig := changeStreamConfig{
 		readConcern:    coll.readConcern,
 		readPreference: coll.readPreference,
@@ -2029,6 +2222,11 @@ func (coll *Collection) Drop(ctx context.Context, opts ...options.Lister[options
 
 	ef := args.EncryptedFields
 
+	var additionalCmd bson.D
+	if cmd, ok := optionsutil.Value(args.Internal, "addCommandFields").(bson.D); ok {
+		additionalCmd = cmd
+	}
+
 	if ef == nil {
 		ef = coll.db.getEncryptedFieldsFromMap(coll.name)
 	}
@@ -2041,14 +2239,17 @@ func (coll *Collection) Drop(ctx context.Context, opts ...options.Lister[options
 	}
 
 	if ef != nil {
-		return coll.dropEncryptedCollection(ctx, ef)
+		return coll.dropEncryptedCollection(ctx, ef, additionalCmd)
 	}
 
-	return coll.drop(ctx)
+	return coll.drop(ctx, additionalCmd)
 }
 
 // dropEncryptedCollection drops a collection with EncryptedFields.
-func (coll *Collection) dropEncryptedCollection(ctx context.Context, ef any) error {
+//
+// additionalCmd is applied only to the drop of the data collection, not to the
+// associated encryption state collections.
+func (coll *Collection) dropEncryptedCollection(ctx context.Context, ef any, additionalCmd bson.D) error {
 	efBSON, err := marshal(ef, coll.bsonOpts, coll.registry)
 	if err != nil {
 		return fmt.Errorf("error transforming document: %w", err)
@@ -2060,7 +2261,7 @@ func (coll *Collection) dropEncryptedCollection(ctx context.Context, ef any) err
 	if err != nil {
 		return err
 	}
-	if err := coll.db.Collection(escCollection).drop(ctx); err != nil {
+	if err := coll.db.Collection(escCollection).drop(ctx, nil); err != nil {
 		return err
 	}
 
@@ -2069,16 +2270,16 @@ func (coll *Collection) dropEncryptedCollection(ctx context.Context, ef any) err
 	if err != nil {
 		return err
 	}
-	if err := coll.db.Collection(ecocCollection).drop(ctx); err != nil {
+	if err := coll.db.Collection(ecocCollection).drop(ctx, nil); err != nil {
 		return err
 	}
 
 	// Drop the data collection.
-	return coll.drop(ctx)
+	return coll.drop(ctx, additionalCmd)
 }
 
 // drop drops a collection without EncryptedFields.
-func (coll *Collection) drop(ctx context.Context) error {
+func (coll *Collection) drop(ctx context.Context, additionalCmd bson.D) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -2104,14 +2305,22 @@ func (coll *Collection) drop(ctx context.Context) error {
 
 	selector := makePinnedSelector(sess, coll.writeSelector)
 
-	op := operation.NewDropCollection().
-		Session(sess).WriteConcern(wc).CommandMonitor(coll.client.monitor).
-		ServerSelector(selector).ClusterClock(coll.client.clock).
-		Database(coll.db.name).Collection(coll.name).
-		Deployment(coll.client.deployment).Crypt(coll.client.cryptFLE).
-		ServerAPI(coll.client.serverAPI).Timeout(coll.client.timeout).
-		Authenticator(coll.client.authenticator)
-	err = op.Execute(ctx)
+	op := dropCollectionOp{
+		session:       sess,
+		writeConcern:  wc,
+		monitor:       coll.client.monitor,
+		selector:      selector,
+		clock:         coll.client.clock,
+		database:      coll.db.name,
+		collection:    coll.name,
+		deployment:    coll.client.deployment,
+		crypt:         coll.client.cryptFLE,
+		serverAPI:     coll.client.serverAPI,
+		timeout:       coll.client.timeout,
+		authenticator: coll.client.authenticator,
+		additionalCmd: additionalCmd,
+	}
+	err = op.execute(ctx)
 
 	// ignore namespace not found errors
 	var driverErr driver.Error

@@ -9,9 +9,13 @@ package topology
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"io"
 	"math/rand"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,6 +28,7 @@ import (
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/description"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/mnet"
+	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/ocsp"
 	"github.com/pritunl/mongo-go-driver/v2/x/mongo/driver/wiremessage"
 )
 
@@ -61,18 +66,139 @@ func TestConnection(t *testing.T) {
 			})
 		})
 		t.Run("connect", func(t *testing.T) {
-			t.Run("dialer error", func(t *testing.T) {
-				err := errors.New("dialer error")
-				var want error = ConnectionError{Wrapped: err, init: true, message: "failed to connect to testaddr:27017"}
-				conn := newConnection(address.Address("testaddr"), WithDialer(func(Dialer) Dialer {
-					return DialerFunc(func(context.Context, string, string) (net.Conn, error) { return nil, err })
-				}))
-				got := conn.connect(context.Background())
-				if !cmp.Equal(got, want, cmp.Comparer(compareErrors)) {
-					t.Errorf("errors do not match. got %v; want %v", got, want)
-				}
-				connState := atomic.LoadInt64(&conn.state)
-				assert.Equal(t, connDisconnected, connState, "expected connection state %v, got %v", connDisconnected, connState)
+			t.Run("connection refused gets backpressure labels", func(t *testing.T) {
+				conn := newConnection(address.Address("127.0.0.1:1"))
+				err := conn.connect(context.Background())
+				var de driver.Error
+				require.True(t, errors.As(err, &de), "expected driver.Error, got %T: %v", err, err)
+				assert.True(t, de.HasErrorLabel(driver.ErrSystemOverloadedError),
+					"expected SystemOverloadedError label on connection refused error")
+				assert.True(t, de.HasErrorLabel(driver.ErrRetryableError),
+					"expected RetryableError label on connection refused error")
+			})
+			t.Run("DNS lookup failure does not get backpressure labels", func(t *testing.T) {
+				conn := newConnection(address.Address("nonexistent.invalid:27017"))
+				err := conn.connect(context.Background())
+				var de driver.Error
+				assert.False(t, errors.As(err, &de),
+					"DNS errors should not be wrapped in driver.Error with backpressure labels, got: %v", err)
+				var connErr ConnectionError
+				require.True(t, errors.As(err, &connErr), "expected ConnectionError, got %T: %v", err, err)
+				var dnsErr *net.DNSError
+				assert.True(t, errors.As(connErr.Wrapped, &dnsErr),
+					"expected *net.DNSError inside ConnectionError, got %T: %v", connErr.Wrapped, connErr.Wrapped)
+			})
+			t.Run("TLS unknown authority error does not get backpressure labels", func(t *testing.T) {
+				conn := newConnection(address.Address("google.com:443"),
+					WithTLSConfig(func(_ *tls.Config) *tls.Config {
+						return &tls.Config{
+							ServerName: "google.com",
+							RootCAs:    x509.NewCertPool(),
+						}
+					}),
+				)
+				err := conn.connect(context.Background())
+				var de driver.Error
+				assert.False(t, errors.As(err, &de),
+					"x509.UnknownAuthorityError should not get backpressure labels, got: %v", err)
+				var connErr ConnectionError
+				require.True(t, errors.As(err, &connErr),
+					"expected ConnectionError, got %T: %v", err, err)
+				var unknownCAErr x509.UnknownAuthorityError
+				assert.True(t, errors.As(connErr.Wrapped, &unknownCAErr),
+					"expected x509.UnknownAuthorityError, got %T: %v", connErr.Wrapped, connErr.Wrapped)
+			})
+			t.Run("TLS hostname mismatch does not get backpressure labels", func(t *testing.T) {
+				conn := newConnection(address.Address("google.com:443"),
+					WithTLSConfig(func(_ *tls.Config) *tls.Config {
+						return &tls.Config{
+							ServerName: "wronghost.example.com",
+						}
+					}),
+				)
+				err := conn.connect(context.Background())
+				var de driver.Error
+				assert.False(t, errors.As(err, &de),
+					"x509.HostnameError should not get backpressure labels, got: %v", err)
+				var connErr ConnectionError
+				require.True(t, errors.As(err, &connErr),
+					"expected ConnectionError, got %T: %v", err, err)
+				var hostErr x509.HostnameError
+				assert.True(t, errors.As(connErr.Wrapped, &hostErr),
+					"expected x509.HostnameError, got %T: %v", connErr.Wrapped, connErr.Wrapped)
+			})
+			t.Run("TLS record header error does not get backpressure labels", func(t *testing.T) {
+				// Create a conn that responds with non-TLS data. The TLS client
+				// will fail with tls.RecordHeaderError because the first bytes
+				// aren't a valid TLS record.
+				addr := bootstrapConnections(t, 1, func(c net.Conn) {
+					defer c.Close()
+					if _, err := c.Write([]byte("not a TLS server")); err != nil {
+						return
+					}
+					_, _ = io.Copy(io.Discard, c)
+				})
+
+				conn := newConnection(address.Address(addr.String()),
+					WithTLSConfig(func(*tls.Config) *tls.Config {
+						return &tls.Config{InsecureSkipVerify: true}
+					}),
+				)
+				err := conn.connect(context.Background())
+
+				var de driver.Error
+				require.False(t,
+					errors.As(err, &de),
+					"tls.RecordHeaderError should not be wrapped by driver.Error, but it is: %v",
+					err)
+
+				var connErr ConnectionError
+				require.True(t,
+					errors.As(err, &connErr),
+					"expected a ConnectionError, but got %[1]T: %[1]v",
+					err)
+
+				var recordHeaderErr tls.RecordHeaderError
+				require.True(t,
+					errors.As(connErr.Wrapped, &recordHeaderErr),
+					"expected a tls.RecordHeaderError wrapped by a ConnectionError, but got %[1]T: %[1]v",
+					connErr.Wrapped)
+			})
+			t.Run("connection reset during TLS handshake gets backpressure labels", func(t *testing.T) {
+				// Accept and immediately reset the connection. SetLinger(0)
+				// makes Close send a TCP RST instead of a FIN, so the TLS
+				// handshake fails with an I/O error, that is a network error
+				// rather than a non-I/O TLS error, so it must keep the
+				// backpressure labels.
+				addr := bootstrapConnections(t, 1, func(c net.Conn) {
+					if tcpConn, ok := c.(*net.TCPConn); ok {
+						_ = tcpConn.SetLinger(0)
+					}
+					_ = c.Close()
+				})
+
+				conn := newConnection(address.Address(addr.String()),
+					WithTLSConfig(func(*tls.Config) *tls.Config {
+						return &tls.Config{InsecureSkipVerify: true}
+					}),
+				)
+				err := conn.connect(context.Background())
+
+				var de driver.Error
+				require.True(t,
+					errors.As(err, &de),
+					"expected a driver.Error, but got %[1]T: %[1]v",
+					err)
+				require.True(t, de.HasErrorLabel(driver.ErrSystemOverloadedError),
+					"expected SystemOverloadedError label on a connection reset error, got: %v", err)
+				require.True(t, de.HasErrorLabel(driver.ErrRetryableError),
+					"expected RetryableError label on a connection reset error, got: %v", err)
+
+				var recordHeaderErr tls.RecordHeaderError
+				require.False(t,
+					errors.As(err, &recordHeaderErr),
+					"a connection reset must not be reported as a tls.RecordHeaderError, got: %v",
+					err)
 			})
 			t.Run("handshaker error", func(t *testing.T) {
 				err := errors.New("handshaker error")
@@ -1160,4 +1286,69 @@ func TestConnectionError(t *testing.T) {
 		_, err = conn.readWireMessage(ctx)
 		assert.ErrorContains(t, err, "client timed out waiting for server response")
 	})
+}
+
+func TestConnection_RemoteTLSAlert_NoBackpressure(t *testing.T) {
+	emptyHandler := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+	srv := httptest.NewUnstartedServer(emptyHandler)
+
+	// USE TLS 1.3 to ensure that the server sends a TLS alert when the client
+	// attempts to connect with TLS 1.2.
+	srv.TLS = &tls.Config{MinVersion: tls.VersionTLS13}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+
+	addr := address.Address(srv.Listener.Addr().String())
+	connTLSConfig := &tls.Config{
+		InsecureSkipVerify: true,
+		MinVersion:         tls.VersionTLS12,
+		MaxVersion:         tls.VersionTLS12,
+	}
+
+	conn := newConnection(addr, WithTLSConfig(func(*tls.Config) *tls.Config {
+		return connTLSConfig
+	}))
+
+	err := conn.connect(context.Background())
+	require.Error(t, err)
+
+	// Confirm that the peer sent an alert rather than the handshake failing
+	// some other way.
+	var connErr ConnectionError
+	require.ErrorAs(t, err, &connErr)
+
+	var opErr *net.OpError
+	require.ErrorAs(t, connErr.Wrapped, &opErr)
+	require.Equal(t, "remote error", opErr.Op)
+
+	var de driver.Error
+	require.NotErrorAs(t, err, &de)
+}
+
+func TestConnection_OCSPError_NoBackpressure(t *testing.T) {
+	emptyHandler := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+	srv := httptest.NewTLSServer(emptyHandler)
+	t.Cleanup(srv.Close)
+
+	pool := x509.NewCertPool()
+	pool.AddCert(srv.Certificate())
+
+	addr := address.Address(srv.Listener.Addr().String())
+	connTLSConfig := &tls.Config{
+		RootCAs:    pool,
+		MinVersion: tls.VersionTLS12,
+	}
+
+	conn := newConnection(addr, WithTLSConfig(func(*tls.Config) *tls.Config {
+		return connTLSConfig
+	}))
+
+	err := conn.connect(context.Background())
+	require.Error(t, err)
+
+	var ocspErr *ocsp.Error
+	require.ErrorAs(t, err, &ocspErr)
+
+	var de driver.Error
+	require.NotErrorAs(t, err, &de)
 }

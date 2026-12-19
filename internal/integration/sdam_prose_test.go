@@ -19,6 +19,7 @@ import (
 	"github.com/pritunl/mongo-go-driver/v2/bson"
 	"github.com/pritunl/mongo-go-driver/v2/event"
 	"github.com/pritunl/mongo-go-driver/v2/internal/assert"
+	"github.com/pritunl/mongo-go-driver/v2/internal/eventtest"
 	"github.com/pritunl/mongo-go-driver/v2/internal/failpoint"
 	"github.com/pritunl/mongo-go-driver/v2/internal/handshake"
 	"github.com/pritunl/mongo-go-driver/v2/internal/integration/mtest"
@@ -69,7 +70,7 @@ func TestSDAMProse(t *testing.T) {
 		}
 		start := time.Now()
 		time.Sleep(2 * time.Second)
-		messages := mt.GetProxiedMessages()
+		messages := mt.GetProxyCapture().Drain()
 		duration := time.Since(start)
 
 		hosts, err := mongoutil.HostsFromURI(mtest.ClusterURI())
@@ -98,7 +99,10 @@ func TestSDAMProse(t *testing.T) {
 			SetAppName("streamingRttTest")
 		mtOpts := mtest.NewOptions().
 			MinServerVersion("4.4").
-			ClientOptions(clientOpts)
+			ClientOptions(clientOpts).
+			// TODO(GODRIVER-3328): FailPoints are not currently reliable on sharded
+			// clusters. Remove this exclusion once we fix that.
+			Topologies(mtest.Single, mtest.ReplicaSet, mtest.LoadBalanced)
 		mt.RunOpts("rtt is continuously updated", mtOpts, func(mt *mtest.T) {
 			// Test that the RTT monitor updates the RTT for server descriptions.
 
@@ -178,7 +182,6 @@ func TestSDAMProse(t *testing.T) {
 		pingTime := time.Since(start)
 		assert.True(mt, pingTime > 2000*time.Millisecond && pingTime < 3500*time.Millisecond,
 			"expected Ping to take between 2 and 3.5 seconds, took %v seconds", pingTime.Seconds())
-
 	})
 }
 
@@ -281,4 +284,57 @@ func TestServerHeartbeatStartedEvent(t *testing.T) {
 
 		assert.LessOrEqual(mt, heartbeatStartedCount.Load(), serverCount)
 	})
+}
+
+func TestConnectionPoolBackpressure(t *testing.T) {
+	mt := mtest.New(t, mtest.NewOptions().
+		MinServerVersion("7.0").
+		Topologies(mtest.Single, mtest.ReplicaSet))
+
+	tpm := eventtest.NewTestPoolMonitor()
+	mt.ResetClient(options.Client().
+		SetMaxConnecting(100).
+		SetPoolMonitor(tpm.PoolMonitor))
+
+	admin := mt.Client.Database("admin")
+	parameters := []struct {
+		name string
+		val  any
+	}{
+		{"ingressConnectionEstablishmentRateLimiterEnabled", true},
+		{"ingressConnectionEstablishmentRatePerSec", 20},
+		{"ingressConnectionEstablishmentBurstCapacitySecs", 1},
+		{"ingressConnectionEstablishmentMaxQueueDepth", 1},
+	}
+	for _, p := range parameters {
+		err := admin.RunCommand(context.Background(), bson.D{{"setParameter", 1}, {p.name, p.val}}).Err()
+		require.NoError(mt, err)
+	}
+	defer func() {
+		time.Sleep(1 * time.Second)
+		_ = admin.RunCommand(context.Background(), bson.D{{"setParameter", 1}, {"ingressConnectionEstablishmentRateLimiterEnabled", false}})
+	}()
+
+	_, err := mt.Coll.InsertOne(context.Background(), bson.D{})
+	require.NoError(mt, err)
+
+	var wg sync.WaitGroup
+	filter := bson.D{{Key: "$where", Value: "function() { sleep(2000); return true; }"}}
+	for i := 0; i < 100; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// Ignore errors raised by the command.
+			_ = mt.Coll.FindOne(context.Background(), filter).Err()
+		}()
+	}
+	wg.Wait()
+
+	checkOutFailedEvents := tpm.Events(func(evt *event.PoolEvent) bool {
+		return evt.Type == event.ConnectionCheckOutFailed
+	})
+	assert.GreaterOrEqual(mt, len(checkOutFailedEvents), 10,
+		"Expected >= 10 failures, got %d", len(checkOutFailedEvents))
+
+	assert.False(mt, tpm.IsPoolCleared(), "Pool should not have cleared")
 }

@@ -13,25 +13,46 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/pritunl/mongo-go-driver/v2/bson"
+	"github.com/pritunl/mongo-go-driver/v2/internal/integration/mtest"
 	"github.com/pritunl/mongo-go-driver/v2/mongo"
 	"github.com/pritunl/mongo-go-driver/v2/mongo/options"
 	"github.com/pritunl/mongo-go-driver/v2/x/bsonx/bsoncore"
 )
 
-var (
-	// ErrEntityMapOpen is returned when a slice entity is accessed while the EntityMap is open
-	ErrEntityMapOpen = errors.New("slices cannot be accessed while EntityMap is open")
-)
+// ErrEntityMapOpen is returned when a slice entity is accessed while the EntityMap is open
+var ErrEntityMapOpen = errors.New("slices cannot be accessed while EntityMap is open")
 
 var (
 	tlsCAFile                   = os.Getenv("CSFLE_TLS_CA_FILE")
 	tlsClientCertificateKeyFile = os.Getenv("CSFLE_TLS_CLIENT_CERT_FILE")
 )
+
+var (
+	// qeCollectionPattern matches collections automatically created for
+	// queryable encryption.
+	qeCollectionPattern = regexp.MustCompile("^enxcol_.*.e(sc|coc)$")
+
+	placeholderDoc = bsoncore.NewDocumentBuilder().AppendInt32("$$placeholder", 1).Build()
+)
+
+const defaultLocalKeyBase64 = "Mng0NCt4ZHVUYUJCa1kxNkVyNUR1QURhZ2h2UzR2d2RrZzh0cFBwM3R6NmdWMDFBMUN3YkQ5aXRRMkhGRGdQV09wOGVNYUMxT2k3NjZKelhaQmRCZGJkTXVyZG9uSjFk"
+
+type AutoEncryptOpts struct {
+	KmsProviders         kmsProviders             `bson:"kmsProviders"`
+	SchemaMap            map[string]any           `bson:"schemaMap"`
+	KeyVaultNameSpace    string                   `bson:"keyVaultNamespace"`
+	BypassAutoEncryption bool                     `bson:"bypassAutoEncryption"`
+	EncryptedFieldsMap   map[string]any           `bson:"encryptedFieldsMap"`
+	BypassQueryAnalysis  bool                     `bson:"bypassQueryAnalysis"`
+	Extra                map[string]bson.RawValue `bson:",inline"`
+}
 
 type storeEventsAsEntitiesConfig struct {
 	EventListID string   `bson:"id"`
@@ -52,6 +73,7 @@ type entityOptions struct {
 	ID string `bson:"id"`
 
 	// Options for client entities.
+	AutoEncryptOpts          *AutoEncryptOpts              `bson:"autoEncryptOpts"`
 	URIOptions               bson.M                        `bson:"uriOptions"`
 	UseMultipleMongoses      *bool                         `bson:"useMultipleMongoses"`
 	ObserveEvents            []string                      `bson:"observeEvents"`
@@ -82,6 +104,11 @@ type entityOptions struct {
 	DatabaseID string `bson:"database"`
 
 	ClientEncryptionOpts *clientEncryptionOpts `bson:"clientEncryptionOpts"`
+
+	// Maximum duration (in milliseconds) that the test runner MUST wait for each
+	// connection pool to be populated with minPoolSize. Any CMAP and SDAM events
+	// that occur before the pool is populated will be ignored.
+	AwaitMinPoolSizeMS *int `bson:"awaitMinPoolSizeMS"`
 }
 
 func (eo *entityOptions) setHeartbeatFrequencyMS(freq time.Duration) {
@@ -100,7 +127,8 @@ func (eo *entityOptions) setHeartbeatFrequencyMS(freq time.Duration) {
 // newCollectionEntityOptions constructs an entity options object for a
 // collection.
 func newCollectionEntityOptions(id string, databaseID string, collectionName string,
-	opts *dbOrCollectionOptions) *entityOptions {
+	opts *dbOrCollectionOptions,
+) *entityOptions {
 	options := &entityOptions{
 		ID:                id,
 		DatabaseID:        databaseID,
@@ -176,10 +204,10 @@ func newBackgroundRoutine() *backgroundRoutine {
 }
 
 type clientEncryptionOpts struct {
-	KeyVaultClient    string              `bson:"keyVaultClient"`
-	KeyVaultNamespace string              `bson:"keyVaultNamespace"`
-	KmsProviders      map[string]bson.Raw `bson:"kmsProviders"`
-	KeyExpirationMS   *int64              `bson:"keyExpirationMS"`
+	KeyVaultClient    string       `bson:"keyVaultClient"`
+	KeyVaultNamespace string       `bson:"keyVaultNamespace"`
+	KmsProviders      kmsProviders `bson:"kmsProviders"`
+	KeyExpirationMS   *int64       `bson:"keyExpirationMS"`
 }
 
 // EntityMap is used to store entities during tests. This type enforces uniqueness so no two entities can have the same
@@ -238,13 +266,30 @@ func newEntityMap() *EntityMap {
 	return em
 }
 
-func (em *EntityMap) addBSONEntity(id string, val bson.RawValue) error {
+func (em *EntityMap) addBSONEntity(id string, val any) error {
 	if err := em.verifyEntityDoesNotExist(id); err != nil {
 		return err
 	}
 
 	em.allEntities[id] = struct{}{}
-	em.bsonValues[id] = val
+
+	// If val is already a bson.RawValue, use it directly to preserve the original
+	// type and bytes. If not, construct a new bson.RawValue.
+	rv, ok := val.(bson.RawValue)
+	if !ok {
+		typ, bytes, err := bson.MarshalValue(val)
+		if err != nil {
+			return fmt.Errorf("error marshaling BSON value for entity ID %q: %w", id, err)
+		}
+
+		rv = bson.RawValue{
+			Type:  typ,
+			Value: bytes,
+		}
+	}
+
+	em.bsonValues[id] = rv
+
 	return nil
 }
 
@@ -497,6 +542,23 @@ func (em *EntityMap) close(ctx context.Context) []error {
 		}
 	}
 
+	// Clear automatically created collections used for queryable encryption
+	for id, db := range em.dbEntites {
+		colls, err := db.ListCollectionNames(ctx, bson.D{})
+		if err != nil {
+			errs = append(errs, fmt.Errorf("error listing collections in database with ID %q: %w", id, err))
+			continue
+		}
+		for _, coll := range colls {
+			if qeCollectionPattern.MatchString(coll) {
+				err = db.Collection(coll).Drop(ctx)
+				if err != nil {
+					errs = append(errs, fmt.Errorf("error clearing collection %q: %w", coll, err))
+				}
+			}
+		}
+	}
+
 	for id, client := range em.clientEntities {
 		if ok := em.keyVaultClientIDs[id]; ok {
 			// Client will be closed in clientEncryption.Close()
@@ -557,13 +619,13 @@ func (em *EntityMap) addDatabaseEntity(entityOptions *entityOptions) error {
 // getKmsCredential processes a value of an input KMS provider credential.
 // An empty document returns from the environment.
 // A string is returned as-is.
-func getKmsCredential(kmsDocument bson.Raw, credentialName string, envVar string, defaultValue string) (string, error) {
+func getKmsCredential(kmsDocument bson.Raw, credentialName string, envVar string, defaultValue string) (any, error) {
 	credentialVal, err := kmsDocument.LookupErr(credentialName)
 	if errors.Is(err, bsoncore.ErrElementNotFound) {
-		return "", nil
+		return nil, nil
 	}
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
 	if str, ok := credentialVal.StringValueOK(); ok {
@@ -573,162 +635,165 @@ func getKmsCredential(kmsDocument bson.Raw, credentialName string, envVar string
 	var ok bool
 	var doc bson.Raw
 	if doc, ok = credentialVal.DocumentOK(); !ok {
-		return "", fmt.Errorf("expected String or Document for %v, got: %v", credentialName, credentialVal)
+		return nil, fmt.Errorf("expected String or Document for %v, got: %v", credentialName, credentialVal)
 	}
-
-	placeholderDoc := bsoncore.NewDocumentBuilder().AppendInt32("$$placeholder", 1).Build()
 
 	// Check if document is a placeholder.
 	if !bytes.Equal(doc, placeholderDoc) {
-		return "", fmt.Errorf("unexpected non-empty document for %v: %v", credentialName, doc)
+		return nil, fmt.Errorf("unexpected non-empty document for %v: %v", credentialName, doc)
 	}
+
 	if envVar == "" {
 		return defaultValue, nil
 	}
-	if os.Getenv(envVar) == "" {
-		if defaultValue != "" {
-			return defaultValue, nil
-		}
-		return "", fmt.Errorf("unable to get environment value for %v. Please set the CSFLE environment variable: %v", credentialName, envVar)
+	if value := os.Getenv(envVar); value != "" {
+		return value, nil
 	}
-	return os.Getenv(envVar), nil
+	if defaultValue != "" {
+		return defaultValue, nil
+	}
+	return nil, fmt.Errorf("unable to get environment value for %v. Please set the CSFLE environment variable: %v", credentialName, envVar)
+}
 
+type kmsProviders map[string]map[string]any
+
+// Unmarshaling kmsProviders is not necessary for non-CSFLE tests. On master,
+// KMS credentials resolve at entity-creation time, which runs after the
+// runOnRequirements skip gate, so the valid-pass/kmsProviders-* files skip in
+// non-CSFLE builds, which will cause spurious CI failures.
+//
+// At the time of writing this, there is not UTF support for mixed CSE/non-CSE
+// tests.
+func (kp *kmsProviders) UnmarshalBSON(data []byte) error {
+	if !mtest.IsCSFLEEnabled() {
+		return nil
+	}
+
+	if *kp == nil {
+		*kp = make(kmsProviders)
+	}
+
+	els, err := bson.Raw(data).Elements()
+	if err != nil {
+		return err
+	}
+
+	for _, el := range els {
+		provider := make(map[string]any)
+		key := el.Key()
+		base, _, _ := strings.Cut(key, ":")
+		opt := el.Value().Document()
+
+		switch base {
+		case "aws":
+			accessKeyID := "FLE_AWS_KEY"
+			secretAccessKey := "FLE_AWS_SECRET"
+
+			// replace with temporary access, if sessionToken placeholder exists
+			v, err := getKmsCredential(opt, "sessionToken", "", "$$placeholder")
+			if err != nil {
+				return err
+			}
+			if v == "$$placeholder" {
+				provider["sessionToken"] = os.Getenv("CSFLE_AWS_TEMP_SESSION_TOKEN")
+				accessKeyID = "CSFLE_AWS_TEMP_ACCESS_KEY_ID"
+				secretAccessKey = "CSFLE_AWS_TEMP_SECRET_ACCESS_KEY"
+			} else if v != nil {
+				provider["sessionToken"] = v
+			}
+
+			for _, e := range []struct {
+				key    string
+				envVar string
+			}{
+				{key: "accessKeyId", envVar: accessKeyID},
+				{key: "secretAccessKey", envVar: secretAccessKey},
+			} {
+				v, err = getKmsCredential(opt, e.key, e.envVar, "")
+				if err != nil {
+					return err
+				}
+				if v != nil {
+					provider[e.key] = v
+				}
+			}
+		case "azure":
+			for _, e := range []struct {
+				key    string
+				envVar string
+			}{
+				{key: "tenantId", envVar: "FLE_AZURE_TENANTID"},
+				{key: "clientId", envVar: "FLE_AZURE_CLIENTID"},
+				{key: "clientSecret", envVar: "FLE_AZURE_CLIENTSECRET"},
+			} {
+				v, err := getKmsCredential(opt, e.key, e.envVar, "")
+				if err != nil {
+					return err
+				}
+				if v != nil {
+					provider[e.key] = v
+				}
+			}
+		case "gcp":
+			for _, e := range []struct {
+				key    string
+				envVar string
+			}{
+				{key: "email", envVar: "FLE_GCP_EMAIL"},
+				{key: "privateKey", envVar: "FLE_GCP_PRIVATEKEY"},
+			} {
+				v, err := getKmsCredential(opt, e.key, e.envVar, "")
+				if err != nil {
+					return err
+				}
+				if v != nil {
+					provider[e.key] = v
+				}
+			}
+		case "kmip":
+			v, err := getKmsCredential(opt, "endpoint", "", "localhost:5698")
+			if err != nil {
+				return err
+			}
+			if v != nil {
+				provider["endpoint"] = v
+			}
+		case "local":
+			v, err := getKmsCredential(opt, "key", "", defaultLocalKeyBase64)
+			if err != nil {
+				return err
+			}
+			if v != nil {
+				provider["key"] = v
+			}
+		default:
+			return fmt.Errorf("unrecognized KMS provider: %s", key)
+		}
+		(*kp)[key] = provider
+	}
+	return nil
+}
+
+type tlsConfigSetter[T any] interface {
+	SetTLSConfig(map[string]*tls.Config) T
+}
+
+func setKmipTLSConfig[T tlsConfigSetter[T]](bldr T, kmsProviders kmsProviders) (T, error) {
+	if _, ok := kmsProviders["kmip"]; !ok || tlsClientCertificateKeyFile == "" || tlsCAFile == "" {
+		return bldr, nil
+	}
+	cfg, err := options.BuildTLSConfig(map[string]any{
+		"tlsCertificateKeyFile": tlsClientCertificateKeyFile,
+		"tlsCAFile":             tlsCAFile,
+	})
+	if err != nil {
+		return bldr, fmt.Errorf("error constructing tls config: %w", err)
+	}
+	return bldr.SetTLSConfig(map[string]*tls.Config{"kmip": cfg}), nil
 }
 
 func (em *EntityMap) addClientEncryptionEntity(entityOptions *entityOptions) error {
-	// Construct KMS providers.
-	kmsProviders := make(map[string]map[string]any)
 	ceo := entityOptions.ClientEncryptionOpts
-	tlsconf := make(map[string]*tls.Config)
-	if aws, ok := ceo.KmsProviders["aws"]; ok {
-		kmsProviders["aws"] = make(map[string]any)
-
-		awsSessionToken, err := getKmsCredential(aws, "sessionToken", "CSFLE_AWS_TEMP_SESSION_TOKEN", "")
-		if err != nil {
-			return err
-		}
-		if awsSessionToken != "" {
-			// Get temporary AWS credentials.
-			kmsProviders["aws"]["sessionToken"] = awsSessionToken
-			awsAccessKeyID, err := getKmsCredential(aws, "accessKeyId", "CSFLE_AWS_TEMP_ACCESS_KEY_ID", "")
-			if err != nil {
-				return err
-			}
-			if awsAccessKeyID != "" {
-				kmsProviders["aws"]["accessKeyId"] = awsAccessKeyID
-			}
-
-			awsSecretAccessKey, err := getKmsCredential(aws, "secretAccessKey", "CSFLE_AWS_TEMP_SECRET_ACCESS_KEY", "")
-			if err != nil {
-				return err
-			}
-			if awsSecretAccessKey != "" {
-				kmsProviders["aws"]["secretAccessKey"] = awsSecretAccessKey
-			}
-		} else {
-			awsAccessKeyID, err := getKmsCredential(aws, "accessKeyId", "FLE_AWS_KEY", "")
-			if err != nil {
-				return err
-			}
-			if awsAccessKeyID != "" {
-				kmsProviders["aws"]["accessKeyId"] = awsAccessKeyID
-			}
-
-			awsSecretAccessKey, err := getKmsCredential(aws, "secretAccessKey", "FLE_AWS_SECRET", "")
-			if err != nil {
-				return err
-			}
-			if awsSecretAccessKey != "" {
-				kmsProviders["aws"]["secretAccessKey"] = awsSecretAccessKey
-			}
-		}
-
-	}
-
-	if azure, ok := ceo.KmsProviders["azure"]; ok {
-		kmsProviders["azure"] = make(map[string]any)
-
-		azureTenantID, err := getKmsCredential(azure, "tenantId", "FLE_AZURE_TENANTID", "")
-		if err != nil {
-			return err
-		}
-		if azureTenantID != "" {
-			kmsProviders["azure"]["tenantId"] = azureTenantID
-		}
-
-		azureClientID, err := getKmsCredential(azure, "clientId", "FLE_AZURE_CLIENTID", "")
-		if err != nil {
-			return err
-		}
-		if azureClientID != "" {
-			kmsProviders["azure"]["clientId"] = azureClientID
-		}
-
-		azureClientSecret, err := getKmsCredential(azure, "clientSecret", "FLE_AZURE_CLIENTSECRET", "")
-		if err != nil {
-			return err
-		}
-		if azureClientSecret != "" {
-			kmsProviders["azure"]["clientSecret"] = azureClientSecret
-		}
-	}
-
-	if gcp, ok := ceo.KmsProviders["gcp"]; ok {
-		kmsProviders["gcp"] = make(map[string]any)
-
-		gcpEmail, err := getKmsCredential(gcp, "email", "FLE_GCP_EMAIL", "")
-		if err != nil {
-			return err
-		}
-		if gcpEmail != "" {
-			kmsProviders["gcp"]["email"] = gcpEmail
-		}
-
-		gcpPrivateKey, err := getKmsCredential(gcp, "privateKey", "FLE_GCP_PRIVATEKEY", "")
-		if err != nil {
-			return err
-		}
-		if gcpPrivateKey != "" {
-			kmsProviders["gcp"]["privateKey"] = gcpPrivateKey
-		}
-	}
-
-	if kmip, ok := ceo.KmsProviders["kmip"]; ok {
-		kmsProviders["kmip"] = make(map[string]any)
-
-		kmipEndpoint, err := getKmsCredential(kmip, "endpoint", "", "localhost:5698")
-		if err != nil {
-			return err
-		}
-
-		if tlsClientCertificateKeyFile != "" && tlsCAFile != "" {
-			cfg, err := options.BuildTLSConfig(map[string]any{
-				"tlsCertificateKeyFile": tlsClientCertificateKeyFile,
-				"tlsCAFile":             tlsCAFile,
-			})
-			if err != nil {
-				return fmt.Errorf("error constructing tls config: %w", err)
-			}
-			tlsconf["kmip"] = cfg
-		}
-
-		if kmipEndpoint != "" {
-			kmsProviders["kmip"]["endpoint"] = kmipEndpoint
-		}
-	}
-
-	if local, ok := ceo.KmsProviders["local"]; ok {
-		kmsProviders["local"] = make(map[string]any)
-
-		defaultLocalKeyBase64 := "Mng0NCt4ZHVUYUJCa1kxNkVyNUR1QURhZ2h2UzR2d2RrZzh0cFBwM3R6NmdWMDFBMUN3YkQ5aXRRMkhGRGdQV09wOGVNYUMxT2k3NjZKelhaQmRCZGJkTXVyZG9uSjFk"
-		localKey, err := getKmsCredential(local, "key", "", defaultLocalKeyBase64)
-		if err != nil {
-			return err
-		}
-		if localKey != "" {
-			kmsProviders["local"]["key"] = localKey
-		}
-	}
 
 	em.keyVaultClientIDs[ceo.KeyVaultClient] = true
 	keyVaultClient, ok := em.clientEntities[ceo.KeyVaultClient]
@@ -738,8 +803,13 @@ func (em *EntityMap) addClientEncryptionEntity(entityOptions *entityOptions) err
 
 	opts := options.ClientEncryption().
 		SetKeyVaultNamespace(ceo.KeyVaultNamespace).
-		SetTLSConfig(tlsconf).
-		SetKmsProviders(kmsProviders)
+		SetKmsProviders(ceo.KmsProviders)
+
+	opts, err := setKmipTLSConfig(opts, ceo.KmsProviders)
+	if err != nil {
+		return err
+	}
+
 	if ceo.KeyExpirationMS != nil {
 		opts.SetKeyExpiration(time.Duration(*ceo.KeyExpirationMS) * time.Millisecond)
 	}
@@ -750,7 +820,6 @@ func (em *EntityMap) addClientEncryptionEntity(entityOptions *entityOptions) err
 	}
 
 	em.clientEncryptionEntities[entityOptions.ID] = ce
-
 	return nil
 }
 
@@ -778,6 +847,22 @@ func (em *EntityMap) addSessionEntity(entityOptions *entityOptions) error {
 	sessionOpts := options.Session()
 	if entityOptions.SessionOptions != nil {
 		sessionOpts = entityOptions.SessionOptions.SessionOptionsBuilder
+
+		// Resolve snapshot time from EntityMap if specified
+		if entityOptions.SessionOptions.snapshotTimeID != nil {
+			snapshotTimeID := *entityOptions.SessionOptions.snapshotTimeID
+			RawTS, err := em.BSONValue(snapshotTimeID)
+			if err != nil {
+				return fmt.Errorf("error retrieving snapshot time for entity %q: %w", snapshotTimeID, err)
+			}
+
+			t, i, ok := RawTS.TimestampOK()
+			if !ok {
+				return fmt.Errorf("snapshot time entity %q is not a timestamp", snapshotTimeID)
+			}
+
+			sessionOpts.SetSnapshotTime(bson.Timestamp{T: t, I: i})
+		}
 	}
 
 	sess, err := client.StartSession(sessionOpts)

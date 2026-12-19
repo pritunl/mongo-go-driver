@@ -57,7 +57,7 @@ The type for `ServerConnectionID` has been changed to `*int64` to prevent an `in
 
 `Client.Connect()` has been removed in favor of `mongo.Connect()`. See the section on `NewClient` for more details.
 
-The `context.Context` parameter has been removed from `mongo.Connect()` because the [deployment connector](https://github.com/pritunl/mongo-go-driver/blob/a76687682f080c9612295b646a00650d00dd16e1/x/mongo/driver/driver.go#L91) doesn’t accept a context, meaning that the context passed to `mongo.Connect()` in previous versions didn't serve a purpose.
+The `context.Context` parameter has been removed from `mongo.Connect()` because the [deployment connector](https://github.com/mongodb/mongo-go-driver/blob/a76687682f080c9612295b646a00650d00dd16e1/x/mongo/driver/driver.go#L91) doesn’t accept a context, meaning that the context passed to `mongo.Connect()` in previous versions didn't serve a purpose.
 
 #### UseSession\[WithOptions\]
 
@@ -526,7 +526,7 @@ function MergeOptions(target, optionsList):
   return target
 ```
 
-Currently, the driver maintains this logic for every options type, e.g. [MergeFindOptions](https://github.com/pritunl/mongo-go-driver/blob/2e7cb372b05cba29facd58aac7e715c3cec4e377/mongo/options/findoptions.go#L257). For v2, we’ve decided to abstract the merge functions by changing the options builder pattern to maintain a slice of setter functions, rather than setting data directly to an options object. Typical usage of options should not change, for example the following is still honored:
+Currently, the driver maintains this logic for every options type, e.g. [MergeFindOptions](https://github.com/mongodb/mongo-go-driver/blob/2e7cb372b05cba29facd58aac7e715c3cec4e377/mongo/options/findoptions.go#L257). For v2, we’ve decided to abstract the merge functions by changing the options builder pattern to maintain a slice of setter functions, rather than setting data directly to an options object. Typical usage of options should not change, for example the following is still honored:
 
 ```go
 opts1 := options.Find().SetBatchSize(1)
@@ -643,7 +643,7 @@ The `ArrayFilters` struct type has been removed in v2. As a result, the `ArrayFi
 
 ### Merge\*Options
 
-All functions that merge options have been removed in favor of a generic solution. See [GODRIVER-2696](https://jira.mongodb.org/browse/GODRIVER-2696) for more information.
+With the exception of `MergeClientOptions`, all functions that merge options have been removed in favor of a generic solution. `MergeClientOptions` is retained to allow combining `*ClientOptions` in a "last-one-wins" fashion. See [GODRIVER-2696](https://jira.mongodb.org/browse/GODRIVER-2696) for more information.
 
 ### MaxTime
 
@@ -891,6 +891,33 @@ fmt.Printf("b3.b type: %T\n", b3["b"])
 ```
 
 Use `Decoder.DefaultDocumentM()` or set the `DefaultDocumentM` field of `options.BSONOptions` to always decode documents into the `bson.M` type.
+
+To decode documents into `map[string]any` instead of `bson.M`, use `Decoder.DefaultDocumentMap()`. While
+`bson.M` is defined as `type M map[string]any`, Go's type system treats `bson.M`
+and `map[string]any` as distinct types. This can break compatibility with
+libraries that expect actual `map[string]any` types.
+
+```go
+b1 := map[string]any{"a": 1, "b": map[string]any{"c": 2}}
+b2, _ := bson.Marshal(b1)
+
+decoder := bson.NewDecoder(bson.NewDocumentReader(bytes.NewReader(b2)))
+decoder.DefaultDocumentMap()
+
+var b3 map[string]any
+decoder.Decode(&b3)
+fmt.Printf("b3.b type: %T\n", b3["b"])
+// Output: b3.b type: map[string]interface {}
+```
+
+Or configure at the client level:
+
+```go
+clientOpts := options.Client().
+    SetBSONOptions(&options.BSONOptions{
+        DefaultDocumentMap: true,
+    })
+```
 
 #### NewDecoder
 
